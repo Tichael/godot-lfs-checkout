@@ -49,6 +49,29 @@ Mark the file types that need locking as `lockable` in your `.gitattributes`:
 Git LFS keeps lockable files read-only until you lock them. Your Godot
 project can be the repository root or a subfolder of it.
 
+## Should scenes and resources be lockable?
+
+Marking `.tscn`/`.tres` as `lockable` is tempting because they don't merge well,
+but it changes the workflow. Lockable files are **data files**: they can only be
+committed on a data branch, so a feature branch ends up script-only, and a
+script that needs a new node has to split its scene change across branches.
+They are stored in LFS, so line-by-line diffs are lost, and Godot rewrites them
+often (moves, renames, Save All), which creates hijacks.
+
+Pick the trade-off that fits the team:
+
+- **Keep scenes as normal text files** (do not mark them `lockable`): diffable
+  and branchable, but textual merge conflicts are possible.
+- **Make them lockable and work trunk-based** on a data branch: no binary
+  conflicts, but scene changes land on that data branch, not on the feature
+  branch (see [Data branches](#data-branches)).
+- **Make them lockable and enable `allowLockOnCodeBranches`**: feature-branch
+  work can check out and edit scenes, then submit them to the data branch
+  separately (see [Data work on a code branch](#data-work-on-a-code-branch)).
+
+The file types listed in the Setup block are examples; add `.tscn`/`.tres`
+there only if you choose one of the lockable options.
+
 ## Data branches
 
 A lock only stops two people from pushing the same file at once. It doesn't
