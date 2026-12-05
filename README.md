@@ -198,6 +198,11 @@ Changelists are stored in `.git/lfs-checkout/`, so they're local to your clone
 and never committed. Code files aren't in changelists: they keep the usual
 staged and unstaged lists and the commit box.
 
+The commit box is for code only. **Stage all** and **Stage File** skip data
+files, and **Commit** is refused while any data file is staged (for example
+with `git add`); the dock then lists them with a button to unstage them. The
+exception is a merge, where data files are staged and committed with the rest.
+
 ## Workflow
 
 Right-click a file in the FileSystem dock:

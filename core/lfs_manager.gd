@@ -424,18 +424,6 @@ func describe_lfs_problems(setup: Dictionary) -> PackedStringArray:
 		lines.append(cli.foreign_lfs_hooks_message(setup.foreign_hooks))
 	return lines
 
-## Staged data files that the data branch rules don't allow committing here
-func get_blocked_staged_data() -> PackedStringArray:
-	var blocked := PackedStringArray()
-	var s := current_snapshot
-	if s.can_commit_data() or s.merge_in_progress:
-		# During a merge, the hook tells merged data from new edits.
-		return blocked
-	for f in s.staged_files:
-		if f.is_data:
-			blocked.append(f.path)
-	return blocked
-
 ## Make a file writable locally without taking its lock
 func hijack_file(path: String, callback: Callable = Callable()) -> void:
 	_run_op("Hijacking " + path, "Hijack File", func(): return cli.hijack_file(path), callback)
@@ -464,19 +452,29 @@ func revert_files(paths: PackedStringArray, callback: Callable = Callable()) -> 
 		return cli.result_ok("Reverted")
 	, callback)
 
+## Data is committed by submitting a changelist, so it's only staged by hand
+## to finish a merge.
+func can_stage(item: GitTypes.FileStatusItem) -> bool:
+	return item == null or not item.is_data or current_snapshot.merge_in_progress
+
 ## Stage a file. Hijacked files are refused: take the lock first.
+## Data files are refused too, outside a merge.
 func stage_file(path: String, callback: Callable = Callable()) -> void:
 	var repo_path := cli.to_repo_path(path)
 	if is_file_hijacked(repo_path):
 		_fail_now("Stage Blocked", "Cannot stage hijacked file '%s'. Check it out (take the lock) first." % repo_path, callback)
 		return
+	if not can_stage(get_changed_item(repo_path)):
+		_fail_now("Stage Blocked", "'%s' is a data file. Submit its changelist to commit it." % repo_path, callback)
+		return
 	_run_op("Staging " + repo_path, "Stage", func(): return cli.stage_files(PackedStringArray([repo_path])), callback, "Staged")
 
-## Stage every change except hijacked files
+## Stage every change except hijacked files and, outside a merge, data files
 func stage_all_valid_changes(callback: Callable = Callable()) -> void:
 	var paths := PackedStringArray()
 	for item in current_snapshot.working_files:
-		paths.append(item.path)
+		if can_stage(item):
+			paths.append(item.path)
 	_run_op("Staging Changes", "Stage All", func(): return cli.stage_files(paths), callback, "Staged all valid changes")
 
 func unstage_file(path: String, callback: Callable = Callable()) -> void:
@@ -493,16 +491,34 @@ func unstage_all_hijacked(callback: Callable = Callable()) -> void:
 func unstage_all(callback: Callable = Callable()) -> void:
 	_run_op("Unstaging All", "Unstage All", func(): return cli.unstage_all(), callback, "Unstaged all")
 
+## Take data files out of the index, keeping their changes
+func unstage_data(callback: Callable = Callable()) -> void:
+	_run_op("Unstaging Data", "Unstage Data", func():
+		var staged := cli.get_staged_data_paths()
+		if not staged.success:
+			return staged
+		return cli.unstage_files(staged.paths)
+	, callback, "Unstaged data files")
+
+## Commit what's staged. Refused while data files are staged, except to finish a merge.
 func commit(message: String, callback: Callable = Callable()) -> void:
 	if message.strip_edges().is_empty():
 		_fail_now("Commit", "Commit message cannot be empty", callback)
 		return
-	var blocked := get_blocked_staged_data()
-	if not blocked.is_empty():
-		_fail_now("Commit", "Data files can only be committed on a data branch (%s). Unstage these or switch branches:\n  %s" % [
-			", ".join(current_snapshot.data_branches), "\n  ".join(blocked)], callback)
-		return
-	_run_op("Committing", "Commit", func(): return cli.commit(message), callback, "Committed")
+	_run_op("Committing", "Commit", func():
+		# Ask git now: the snapshot may not show what was staged outside the editor
+		if not cli.is_merge_in_progress():
+			var staged := cli.get_staged_data_paths()
+			if not staged.success:
+				return staged
+			var data: PackedStringArray = staged.paths
+			if not data.is_empty():
+				var listed := "\n  ".join(data.slice(0, 10))
+				if data.size() > 10:
+					listed += "\n  ...and %d more" % (data.size() - 10)
+				return cli.result_fail("Commit is for code, but %d data files are staged. Unstage them, then commit. Data is committed by submitting its changelist.\n  %s" % [data.size(), listed])
+		return cli.commit(message)
+	, callback, "Committed")
 
 func push(callback: Callable = Callable()) -> void:
 	_run_op("Pushing to remote", "Push", func(): return cli.push(), callback, "Pushed")

@@ -48,6 +48,7 @@ enum TreeBtnId {
 	STAGE_ALL = 20,
 	UNSTAGE_ALL = 21,
 	DISCARD_ALL = 22,
+	UNSTAGE_DATA = 23,
 	CL_SUBMIT = 30,
 	CL_SHELVE = 31,
 	CL_UNSHELVE = 32,
@@ -151,8 +152,8 @@ func _on_op_completed(op_name: String, success: bool, msg: String) -> void:
 			print("LFS Checkout: ", msg)
 		return
 	push_warning("LFS Checkout: %s failed: %s" % [op_name, msg])
-	# Changelist operations can leave things to sort out by hand; say so in a dialog
-	if op_name in ["Submit", "Shelve", "Unshelve"]:
+	# These can leave things to sort out by hand; say so in a dialog
+	if op_name in ["Commit", "Submit", "Shelve", "Unshelve"]:
 		var dialog := AcceptDialog.new()
 		dialog.title = op_name + " Failed"
 		dialog.dialog_text = msg
@@ -237,6 +238,14 @@ func _rebuild_tree(snapshot: GitTypes.RepoSnapshot) -> void:
 	for cl: Changelists.Changelist in lfs_manager.changelists.get_all():
 		var files: Array = groups.get(cl.id, [])
 		_add_changelist(cl, files, snapshot)
+
+	# Data that got staged (outside the addon, say) blocks Commit
+	var staged_data := snapshot.staged_files.filter(func(f): return f.is_data)
+	if not staged_data.is_empty() and not snapshot.merge_in_progress:
+		var data_section := _section("⚠ DATA STAGED, BLOCKS COMMIT (%d)" % staged_data.size(), COLOR_WARN)
+		data_section.add_button(0, _get_icon("Remove"), TreeBtnId.UNSTAGE_DATA, false, "Unstage all data (changes are kept)")
+		for item: GitTypes.FileStatusItem in staged_data:
+			_file_row(data_section, item)
 
 	# 2. Code changes (everything that isn't data)
 	var staged := snapshot.staged_files.filter(func(f): return not f.is_data)
@@ -348,6 +357,8 @@ func _on_tree_button_clicked(item: TreeItem, column: int, id: int, mouse_button_
 			lfs_manager.stage_all_valid_changes()
 		TreeBtnId.UNSTAGE_ALL:
 			lfs_manager.unstage_all()
+		TreeBtnId.UNSTAGE_DATA:
+			lfs_manager.unstage_data()
 		TreeBtnId.DISCARD_ALL:
 			_confirm_discard_all()
 		TreeBtnId.STAGE:

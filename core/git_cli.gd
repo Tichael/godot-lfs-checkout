@@ -361,6 +361,31 @@ static func is_data_path(repo_path: String, lockable: Dictionary) -> bool:
 		return true
 	return repo_path.ends_with(".import") and lockable.get(repo_path.trim_suffix(".import"), false)
 
+## Staged data files, as {success, output, paths}. A rename counts both paths.
+func get_staged_data_paths() -> Dictionary:
+	var status := get_status()
+	if not status.success:
+		return result_fail("Couldn't read git status")
+	var staged := PackedStringArray()
+	var to_check := PackedStringArray()
+	for entry in status.entries:
+		if entry.index == " " or entry.index == "?":
+			continue
+		for path: String in [entry.path, entry.orig_path]:
+			if not path.is_empty():
+				staged.append(path)
+				to_check.append(path)
+				if path.ends_with(".import"):
+					to_check.append(path.trim_suffix(".import"))
+	var lockable := check_lockable_attributes(to_check)
+	var data := PackedStringArray()
+	for path in staged:
+		if is_data_path(path, lockable):
+			data.append(path)
+	var res := result_ok()
+	res.paths = data
+	return res
+
 ## Whether files can be checked out on code branches (they still can't be committed there).
 ## Off by default; set `allowLockOnCodeBranches = true` in .lfscheckout.
 func get_allow_lock_on_code_branches() -> bool:
