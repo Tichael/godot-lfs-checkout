@@ -170,7 +170,7 @@ static func unquote(path: String) -> String:
 # =========================================================================
 
 ## Parsed `git status --porcelain=v2 --branch`.
-## Returns {success, branch: {head, upstream, ahead, behind}, entries: [{path, orig_path, index, work}]}
+## Returns {success, branch: {head, upstream, ahead, behind}, entries: [{path, orig_path, index, work, submodule_dirty_only}]}
 ## index/work codes use v1 letters: " " unchanged, M, A, D, R, C, U, ? untracked.
 func get_status() -> Dictionary:
 	var result := {"success": false, "branch": {"head": "", "upstream": "", "ahead": 0, "behind": 0}, "entries": []}
@@ -200,14 +200,14 @@ func get_status() -> Dictionary:
 				# 1 XY sub mH mI mW hH hI path
 				var f: PackedStringArray = rec.split(" ", true, 8)
 				if f.size() == 9:
-					result.entries.append(_entry(unquote(f[8]), "", f[1]))
+					result.entries.append(_entry(unquote(f[8]), "", f[1], f[2]))
 			"2":
 				# 2 XY sub mH mI mW hH hI Xscore path<TAB>origPath
 				var f: PackedStringArray = rec.split(" ", true, 9)
 				if f.size() == 10:
 					var paths: PackedStringArray = f[9].split("\t")
 					var orig := unquote(paths[1]) if paths.size() > 1 else ""
-					result.entries.append(_entry(unquote(paths[0]), orig, f[1]))
+					result.entries.append(_entry(unquote(paths[0]), orig, f[1], f[2]))
 			"u":
 				# u XY sub m1 m2 m3 mW h1 h2 h3 path
 				var f: PackedStringArray = rec.split(" ", true, 10)
@@ -217,7 +217,7 @@ func get_status() -> Dictionary:
 				result.entries.append({"path": unquote(rec.substr(2)), "orig_path": "", "index": "?", "work": "?"})
 	return result
 
-func _entry(path: String, orig_path: String, xy: String) -> Dictionary:
+func _entry(path: String, orig_path: String, xy: String, sub: String = "N...") -> Dictionary:
 	var x := xy.substr(0, 1)
 	var y := xy.substr(1, 1)
 	return {
@@ -225,6 +225,8 @@ func _entry(path: String, orig_path: String, xy: String) -> Dictionary:
 		"orig_path": orig_path,
 		"index": " " if x == "." else x,
 		"work": " " if y == "." else y,
+		# Submodule changed inside, but still at the same commit
+		"submodule_dirty_only": sub.begins_with("S."),
 	}
 
 # =========================================================================

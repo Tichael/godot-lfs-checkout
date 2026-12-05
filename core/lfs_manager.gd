@@ -152,6 +152,7 @@ func _build_snapshot_sync() -> GitTypes.RepoSnapshot:
 		item.res_path = cli.to_res_path(p)
 		item.is_lockable = snapshot.lockable.get(p, false)
 		item.is_data = GitCLI.is_data_path(p, snapshot.lockable)
+		item.submodule_dirty_only = entry.get("submodule_dirty_only", false)
 		item.change_state = _code_to_change_state(entry.work if entry.work != " " else entry.index)
 		if is_new:
 			item.change_state = GitTypes.ChangeState.UNTRACKED if entry.index == "?" else GitTypes.ChangeState.ADDED
@@ -438,6 +439,10 @@ func revert_files(paths: PackedStringArray, callback: Callable = Callable()) -> 
 	for p in paths:
 		var item := get_changed_item(p)
 		var lock := get_lock(p)
+		# Never touch a submodule's uncommitted work from here
+		if item != null and item.submodule_dirty_only:
+			_fail_now("Revert", "'%s' has uncommitted changes inside the submodule. Revert them in its own repository." % item.path, callback)
+			return
 		jobs.append({
 			"path": cli.to_repo_path(p),
 			"is_new": item != null and item.is_new(),
@@ -453,9 +458,11 @@ func revert_files(paths: PackedStringArray, callback: Callable = Callable()) -> 
 	, callback)
 
 ## Data is committed by submitting a changelist, so it's only staged by hand
-## to finish a merge.
+## to finish a merge. Changes inside a submodule can't be staged from here.
 func can_stage(item: GitTypes.FileStatusItem) -> bool:
-	return item == null or not item.is_data or current_snapshot.merge_in_progress
+	if item == null:
+		return true
+	return not item.submodule_dirty_only and (not item.is_data or current_snapshot.merge_in_progress)
 
 ## Stage a file. Hijacked files are refused: take the lock first.
 ## Data files are refused too, outside a merge.
@@ -464,8 +471,12 @@ func stage_file(path: String, callback: Callable = Callable()) -> void:
 	if is_file_hijacked(repo_path):
 		_fail_now("Stage Blocked", "Cannot stage hijacked file '%s'. Check it out (take the lock) first." % repo_path, callback)
 		return
-	if not can_stage(get_changed_item(repo_path)):
-		_fail_now("Stage Blocked", "'%s' is a data file. Submit its changelist to commit it." % repo_path, callback)
+	var item := get_changed_item(repo_path)
+	if not can_stage(item):
+		var reason := "'%s' is a data file. Submit its changelist to commit it."
+		if item.submodule_dirty_only:
+			reason = "'%s' has uncommitted changes inside the submodule. Commit them in its own repository."
+		_fail_now("Stage Blocked", reason % repo_path, callback)
 		return
 	_run_op("Staging " + repo_path, "Stage", func(): return cli.stage_files(PackedStringArray([repo_path])), callback, "Staged")
 
@@ -479,6 +490,18 @@ func stage_all_valid_changes(callback: Callable = Callable()) -> void:
 
 func unstage_file(path: String, callback: Callable = Callable()) -> void:
 	_run_op("Unstaging " + path, "Unstage", func(): return cli.unstage_files(PackedStringArray([path])), callback, "Unstaged")
+
+## Stage several files in one git run (one run each would fight over the index
+## lock). Files that can't be staged are left out.
+func stage_paths(paths: PackedStringArray, callback: Callable = Callable()) -> void:
+	var valid := PackedStringArray()
+	for p in paths:
+		if not is_file_hijacked(p) and can_stage(get_changed_item(p)):
+			valid.append(p)
+	_run_op("Staging %d files" % valid.size(), "Stage", func(): return cli.stage_files(valid), callback, "Staged")
+
+func unstage_paths(paths: PackedStringArray, callback: Callable = Callable()) -> void:
+	_run_op("Unstaging %d files" % paths.size(), "Unstage", func(): return cli.unstage_files(paths), callback, "Unstaged")
 
 ## Unstage every staged hijacked file
 func unstage_all_hijacked(callback: Callable = Callable()) -> void:
