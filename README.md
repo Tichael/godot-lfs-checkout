@@ -198,6 +198,17 @@ Changelists are stored in `.git/lfs-checkout/`, so they're local to your clone
 and never committed. Code files aren't in changelists: they keep the usual
 staged and unstaged lists and the commit box.
 
+The dock has a **Code** tab (staged files, changes and the commit box) and a
+**Data** tab (changelists, and files locked by others). Each tab title counts
+its changed files. A submodule with uncommitted changes inside is listed in the
+Code tab without Stage or Discard: commit in the submodule first, then stage
+its new commit.
+
+Right-click files in either tab to act on them. Select several with Ctrl or
+Shift first: each action applies to the files it fits, and shows how many when
+that isn't all of them. Right-click a changelist to submit, shelve, rename or
+delete it. A refresh keeps your selection and collapsed sections.
+
 The commit box is for code only. **Stage all** and **Stage File** skip data
 files, and **Commit** is refused while any data file is staged (for example
 with `git add`); the dock then lists them with a button to unstage them. The

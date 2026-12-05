@@ -47,6 +47,8 @@ class FileStatusItem extends RefCounted:
 	var res_path: String = ""             ## Godot res:// path, empty if outside the project
 	var is_lockable: bool = false         ## Marked lockable in .gitattributes
 	var is_data: bool = false             ## Lockable, or the .import file of a lockable file
+	## A submodule with uncommitted changes inside, but no new commit to stage
+	var submodule_dirty_only: bool = false
 	var lock_state: LockState = LockState.NOT_LOCKABLE
 	var lock_owner: String = ""
 	var lock_id: String = ""
@@ -65,6 +67,7 @@ class FileStatusItem extends RefCounted:
 		dst.res_path = res_path
 		dst.is_lockable = is_lockable
 		dst.is_data = is_data
+		dst.submodule_dirty_only = submodule_dirty_only
 		dst.lock_state = lock_state
 		dst.lock_owner = lock_owner
 		dst.lock_id = lock_id

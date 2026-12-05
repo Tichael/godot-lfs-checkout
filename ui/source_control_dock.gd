@@ -6,6 +6,7 @@ extends VBoxContainer
 ## Data files (lockable files and their .import files) are organized in
 ## changelists, which are checked out, shelved and submitted together.
 ## Code files keep the usual staged/unstaged flow and the commit box.
+## Each has its own tab.
 
 const GitTypes = preload("../core/git_types.gd")
 const LFSManager = preload("../core/lfs_manager.gd")
@@ -30,11 +31,20 @@ var new_changelist_btn: Button
 var workflow_label: Label
 var hijack_banner: HijackWarningBanner
 var commit_box: CommitBox
-var file_tree: Tree
+var tabs: TabContainer
+var code_tree: Tree
+var data_tree: Tree
 var move_menu: PopupMenu
+var context_menu: PopupMenu
 
-var root_item: TreeItem
+const TAB_CODE := 0
+const TAB_DATA := 1
+
 var _move_paths := PackedStringArray()
+var _context_actions: Array[Callable] = []  # indexed by context menu item id
+var _collapsed := {}  # section key -> bool, kept while a section is away
+
+const SECTION_KEY := "section_key"
 
 # Tree button IDs
 enum TreeBtnId {
@@ -89,8 +99,6 @@ func _build_ui() -> void:
 	branch_label.clip_text = true
 	header.add_child(branch_label)
 
-	new_changelist_btn = _header_button(header, "Add", "New changelist")
-	new_changelist_btn.pressed.connect(func(): _prompt_name("New Changelist", "", func(n): lfs_manager.create_changelist(n)))
 	refresh_btn = _header_button(header, "Reload", "Refresh status and locks")
 	refresh_btn.pressed.connect(_on_refresh_pressed)
 	fetch_btn = _header_button(header, "Search", "Fetch from remote")
@@ -110,25 +118,59 @@ func _build_ui() -> void:
 	hijack_banner = HijackWarningBanner.new()
 	add_child(hijack_banner)
 
-	# 4. File tree: changelists, then code changes, then others' locks
-	file_tree = Tree.new()
-	file_tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	file_tree.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	file_tree.hide_root = true
-	file_tree.columns = 1
-	file_tree.select_mode = Tree.SELECT_MULTI
-	file_tree.button_clicked.connect(_on_tree_button_clicked)
-	file_tree.item_activated.connect(_on_item_double_clicked)
-	add_child(file_tree)
-	root_item = file_tree.create_item()
+	# 4. Code and data tabs
+	tabs = TabContainer.new()
+	# Same width whichever tab is shown
+	tabs.use_hidden_tabs_for_min_size = true
+	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(tabs)
 
-	# 5. Commit box, for code changes
+	# Code: staged and unstaged files, and the commit box
+	var code_page := _tab_page("Code")
+	code_tree = _file_tree(code_page)
 	commit_box = CommitBox.new()
-	add_child(commit_box)
+	code_page.add_child(commit_box)
+
+	# Data: changelists and others' locks
+	var data_page := _tab_page("Data")
+	new_changelist_btn = Button.new()
+	new_changelist_btn.text = "New Changelist"
+	new_changelist_btn.icon = _get_icon("Add")
+	new_changelist_btn.pressed.connect(func(): _prompt_name("New Changelist", "", func(n): lfs_manager.create_changelist(n)))
+	data_page.add_child(new_changelist_btn)
+	data_tree = _file_tree(data_page)
 
 	move_menu = PopupMenu.new()
 	move_menu.id_pressed.connect(_on_move_menu_id)
 	add_child(move_menu)
+
+	context_menu = PopupMenu.new()
+	context_menu.id_pressed.connect(func(id: int): _context_actions[id].call())
+	add_child(context_menu)
+
+func _tab_page(title: String) -> VBoxContainer:
+	var page := VBoxContainer.new()
+	page.name = title
+	page.add_theme_constant_override("separation", 6)
+	tabs.add_child(page)
+	return page
+
+func _file_tree(parent: Control) -> Tree:
+	var tree := Tree.new()
+	tree.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tree.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tree.hide_root = true
+	tree.columns = 1
+	tree.select_mode = Tree.SELECT_MULTI
+	tree.button_clicked.connect(_on_tree_button_clicked)
+	tree.item_activated.connect(_on_item_double_clicked.bind(tree))
+	# Right-clicking a selected row keeps the whole selection
+	tree.allow_rmb_select = true
+	tree.item_mouse_selected.connect(_on_tree_mouse_selected.bind(tree))
+	tree.gui_input.connect(_on_tree_gui_input.bind(tree))
+	parent.add_child(tree)
+	tree.create_item()
+	return tree
 
 func _header_button(parent: Control, icon_name: String, tooltip: String) -> Button:
 	var btn := Button.new()
@@ -167,7 +209,7 @@ func _on_op_completed(op_name: String, success: bool, msg: String) -> void:
 func _on_snapshot_updated(snapshot: GitTypes.RepoSnapshot) -> void:
 	_update_branch_header(snapshot)
 	_update_workflow_label(snapshot)
-	_rebuild_tree(snapshot)
+	_rebuild_trees(snapshot)
 
 func _update_workflow_label(snapshot: GitTypes.RepoSnapshot) -> void:
 	var lines := PackedStringArray()
@@ -220,63 +262,122 @@ func _update_branch_header(snapshot: GitTypes.RepoSnapshot) -> void:
 	pull_btn.text = str(snapshot.behind_count) if snapshot.behind_count > 0 else ""
 	push_btn.text = str(snapshot.ahead_count) if snapshot.ahead_count > 0 else ""
 
-func _section(text: String, color: Color = Color(0.85, 0.85, 0.85)) -> TreeItem:
-	var section := file_tree.create_item(root_item)
+## key identifies the section across refreshes (its title has a count)
+func _section(tree: Tree, key: String, text: String, color: Color = Color(0.85, 0.85, 0.85)) -> TreeItem:
+	var section := tree.get_root().create_child()
+	section.set_meta(SECTION_KEY, key)
 	section.set_text(0, text)
 	section.set_custom_color(0, color)
 	section.set_selectable(0, false)
 	return section
 
-func _rebuild_tree(snapshot: GitTypes.RepoSnapshot) -> void:
-	file_tree.clear()
-	root_item = file_tree.create_item()
+## Rebuild both trees, keeping what's selected and which sections are collapsed
+func _rebuild_trees(snapshot: GitTypes.RepoSnapshot) -> void:
+	var code_selection := _remember(code_tree)
+	var data_selection := _remember(data_tree)
+	code_tree.clear()
+	code_tree.create_item()
+	data_tree.clear()
+	data_tree.create_item()
 	if not snapshot.is_repo:
+		tabs.set_tab_title(TAB_CODE, "Code")
+		tabs.set_tab_title(TAB_DATA, "Data")
 		return
+	_rebuild_code_tree(snapshot)
+	_rebuild_data_tree(snapshot)
+	_restore(code_tree, code_selection)
+	_restore(data_tree, data_selection)
 
-	# 1. Changelists (data files)
-	var groups := lfs_manager.get_changelist_files()
-	for cl: Changelists.Changelist in lfs_manager.changelists.get_all():
-		var files: Array = groups.get(cl.id, [])
-		_add_changelist(cl, files, snapshot)
+## A file row is identified by its section and path
+func _row_key(row: TreeItem) -> String:
+	var item = row.get_metadata(0)
+	if not item is GitTypes.FileStatusItem:
+		return ""
+	return "%s|%s" % [row.get_parent().get_meta(SECTION_KEY), item.path]
+
+## Note which sections are collapsed, and return the keys of the selected rows
+func _remember(tree: Tree) -> Dictionary:
+	var selected := {}
+	if tree.get_root() == null:
+		return selected
+	for section in tree.get_root().get_children():
+		_collapsed[section.get_meta(SECTION_KEY)] = section.collapsed
+		for row in section.get_children():
+			if row.is_selected(0):
+				selected[_row_key(row)] = true
+	selected.erase("")
+	return selected
+
+func _restore(tree: Tree, selected: Dictionary) -> void:
+	for section in tree.get_root().get_children():
+		for row in section.get_children():
+			if selected.has(_row_key(row)):
+				row.select(0)
+		section.collapsed = _collapsed.get(section.get_meta(SECTION_KEY), false)
+
+func _rebuild_code_tree(snapshot: GitTypes.RepoSnapshot) -> void:
+	var staged := snapshot.staged_files.filter(func(f): return not f.is_data)
+	var working := snapshot.working_files.filter(func(f): return not f.is_data)
+
+	# A file with both staged and unstaged changes counts once
+	var paths := {}
+	for item: GitTypes.FileStatusItem in staged + working:
+		paths[item.path] = true
+	tabs.set_tab_title(TAB_CODE, "Code (%d)" % paths.size())
 
 	# Data that got staged (outside the addon, say) blocks Commit
 	var staged_data := snapshot.staged_files.filter(func(f): return f.is_data)
 	if not staged_data.is_empty() and not snapshot.merge_in_progress:
-		var data_section := _section("⚠ DATA STAGED, BLOCKS COMMIT (%d)" % staged_data.size(), COLOR_WARN)
+		var data_section := _section(code_tree, "data_staged", "⚠ DATA STAGED, BLOCKS COMMIT (%d)" % staged_data.size(), COLOR_WARN)
 		data_section.add_button(0, _get_icon("Remove"), TreeBtnId.UNSTAGE_DATA, false, "Unstage all data (changes are kept)")
 		for item: GitTypes.FileStatusItem in staged_data:
 			_file_row(data_section, item)
 
-	# 2. Code changes (everything that isn't data)
-	var staged := snapshot.staged_files.filter(func(f): return not f.is_data)
-	var working := snapshot.working_files.filter(func(f): return not f.is_data)
-
-	var staged_section := _section("CODE: STAGED (%d)" % staged.size())
+	var staged_section := _section(code_tree, "staged", "STAGED (%d)" % staged.size())
 	if not staged.is_empty():
 		staged_section.add_button(0, _get_icon("Remove"), TreeBtnId.UNSTAGE_ALL, false, "Unstage all")
 	for item: GitTypes.FileStatusItem in staged:
 		var row := _file_row(staged_section, item)
 		row.add_button(0, _get_icon("Remove"), TreeBtnId.UNSTAGE, false, "Unstage")
 
-	var changes_section := _section("CODE: CHANGES (%d)" % working.size())
-	if not working.is_empty():
+	var changes_section := _section(code_tree, "changes", "CHANGES (%d)" % working.size())
+	if working.any(func(f): return not f.submodule_dirty_only):
 		changes_section.add_button(0, _get_icon("Add"), TreeBtnId.STAGE_ALL, false, "Stage all")
 		changes_section.add_button(0, _get_icon("Reload"), TreeBtnId.DISCARD_ALL, false, "Discard all")
 	for item: GitTypes.FileStatusItem in working:
 		var row := _file_row(changes_section, item)
+		# Changes inside a submodule are committed there: nothing to stage or discard here
+		if item.submodule_dirty_only:
+			row.set_text(0, "%s [Changes inside submodule]" % item.path)
+			row.set_custom_color(0, COLOR_MUTED)
+			row.set_tooltip_text(0, "%s\nCommit these changes in the submodule's own repository.\nOnce its commit changes, you can stage it here." % item.path)
+			continue
 		row.add_button(0, _get_icon("Add"), TreeBtnId.STAGE, false, "Stage")
 		row.add_button(0, _get_icon("Reload"), TreeBtnId.DISCARD, false, "Discard changes")
 
-	# 3. Locked by others
+func _rebuild_data_tree(snapshot: GitTypes.RepoSnapshot) -> void:
+	tabs.set_tab_title(TAB_DATA, "Data (%d)" % snapshot.data_files.size())
+
+	# Changelists
+	var groups := lfs_manager.get_changelist_files()
+	for cl: Changelists.Changelist in lfs_manager.changelists.get_all():
+		var files: Array = groups.get(cl.id, [])
+		_add_changelist(cl, files, snapshot)
+
+	# Locked by others
 	if not snapshot.locked_by_other_files.is_empty():
-		var locks_section := _section("🟡 LOCKED BY OTHERS (%d)" % snapshot.locked_by_other_files.size(), COLOR_WARN)
+		var locks_section := _section(data_tree, "locked", "🟡 LOCKED BY OTHERS (%d)" % snapshot.locked_by_other_files.size(), COLOR_WARN)
 		for item in snapshot.locked_by_other_files:
-			var row = file_tree.create_item(locks_section)
+			var row := locks_section.create_child()
 			row.set_text(0, "🟡 %s (%s)" % [item.path, item.lock_owner])
 			row.set_custom_color(0, COLOR_WARN)
 			row.set_metadata(0, item)
 			row.set_tooltip_text(0, "Locked by: %s\nLock ID: %s" % [item.lock_owner, item.lock_id])
 			row.add_button(0, _get_icon("Edit"), TreeBtnId.HIJACK, false, "Hijack (make writable to try changes locally)")
+
+	if data_tree.get_root().get_child_count() == 0:
+		var empty := _section(data_tree, "empty", "No data changes", COLOR_MUTED)
+		empty.set_tooltip_text(0, "Data files you check out or change appear here, in changelists.")
 
 func _add_changelist(cl: Changelists.Changelist, files: Array, snapshot: GitTypes.RepoSnapshot) -> void:
 	# Default is hidden while it's empty; named changelists always show
@@ -294,7 +395,7 @@ func _add_changelist(cl: Changelists.Changelist, files: Array, snapshot: GitType
 		title += "  [push pending]"
 		color = COLOR_WARN
 		tip = "Committed to %s, but not pushed yet. Submit again to push and release the locks." % cl.pending_branch
-	var section := _section(title, color)
+	var section := _section(data_tree, "changelist:" + cl.id, title, color)
 	section.set_metadata(0, {"changelist": cl.id})
 	section.set_tooltip_text(0, tip)
 
@@ -313,7 +414,7 @@ func _add_changelist(cl: Changelists.Changelist, files: Array, snapshot: GitType
 
 	if cl.is_shelved():
 		for p in cl.shelved_files:
-			var row := file_tree.create_item(section)
+			var row := section.create_child()
 			row.set_text(0, "  " + p)
 			row.set_custom_color(0, COLOR_MUTED)
 			row.set_selectable(0, false)
@@ -330,7 +431,7 @@ func _add_changelist(cl: Changelists.Changelist, files: Array, snapshot: GitType
 			row.add_button(0, _get_icon("Reload"), TreeBtnId.DISCARD, false, "Discard changes")
 
 func _file_row(parent: TreeItem, item: GitTypes.FileStatusItem) -> TreeItem:
-	var row := file_tree.create_item(parent)
+	var row := parent.create_child()
 	var label := item.get_status_label()
 	if item.change_state == GitTypes.ChangeState.UNMODIFIED and item.lock_state == GitTypes.LockState.LOCKED_BY_ME:
 		label = "[Checked Out, unchanged]"
@@ -398,13 +499,187 @@ func _on_tree_button_clicked(item: TreeItem, column: int, id: int, mouse_button_
 ## The selected file rows' paths, or just `path` if it isn't among them
 func _selected_or(path: String) -> PackedStringArray:
 	var paths := PackedStringArray()
-	var sel := file_tree.get_next_selected(null)
+	var sel := data_tree.get_next_selected(null)
 	while sel != null:
 		var m = sel.get_metadata(0)
 		if m is GitTypes.FileStatusItem and m.is_data:
 			paths.append(m.path)
-		sel = file_tree.get_next_selected(sel)
+		sel = data_tree.get_next_selected(sel)
 	return paths if paths.has(path) else PackedStringArray([path])
+
+# =========================================================================
+# CONTEXT MENU
+# =========================================================================
+
+func _on_tree_mouse_selected(_position: Vector2, button: int, tree: Tree) -> void:
+	if button != MOUSE_BUTTON_RIGHT:
+		return
+	_build_context_menu(tree)
+	_popup_context_menu()
+
+## Section rows can't be selected, so Tree would collapse or expand one on a
+## right-click. Take the click first: a changelist gets its menu instead.
+func _on_tree_gui_input(event: InputEvent, tree: Tree) -> void:
+	if not (event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_RIGHT and event.pressed):
+		return
+	var row := tree.get_item_at_position(event.position)
+	if row == null or not row.has_meta(SECTION_KEY):
+		return
+	tree.accept_event()
+	var meta = row.get_metadata(0)
+	if meta is Dictionary:
+		_build_changelist_menu(meta.changelist)
+		_popup_context_menu()
+
+func _popup_context_menu() -> void:
+	if context_menu.item_count == 0:
+		return
+	context_menu.reset_size()
+	context_menu.position = Vector2i(get_screen_position() + get_local_mouse_position())
+	context_menu.popup()
+
+func _selected_rows(tree: Tree) -> Array[TreeItem]:
+	var rows: Array[TreeItem] = []
+	var row := tree.get_next_selected(null)
+	while row != null:
+		if row.get_metadata(0) is GitTypes.FileStatusItem:
+			rows.append(row)
+		row = tree.get_next_selected(row)
+	return rows
+
+func _clear_context_menu() -> void:
+	context_menu.clear()
+	_context_actions.clear()
+	# Free the previous submenu now, so the new one can't clash with its name
+	for child in context_menu.get_children():
+		context_menu.remove_child(child)
+		child.queue_free()
+
+## The same actions as the changelist's buttons
+func _build_changelist_menu(cl_id: String) -> void:
+	_clear_context_menu()
+	var cl := lfs_manager.changelists.get_changelist(cl_id)
+	if cl == null:
+		return
+	var files: Array = lfs_manager.get_changelist_files().get(cl_id, [])
+	if cl.is_shelved():
+		_add_context_item("Unshelve", "Load", func(): lfs_manager.unshelve_changelist(cl_id))
+	else:
+		_add_context_item("Submit...", "MoveUp", func(): _prompt_submit(cl_id))
+		context_menu.set_item_disabled(context_menu.item_count - 1, files.is_empty() and not cl.pending_push)
+		_add_context_item("Shelve", "Save", func(): lfs_manager.shelve_changelist(cl_id))
+		context_menu.set_item_disabled(context_menu.item_count - 1, files.is_empty())
+	if not cl.is_default():
+		context_menu.add_separator()
+		_add_context_item("Rename...", "Rename", func():
+			_prompt_name("Rename Changelist", cl.name, func(n): lfs_manager.rename_changelist(cl_id, n)))
+		_add_context_item("Delete", "Remove", func(): lfs_manager.delete_changelist(cl_id))
+		context_menu.set_item_disabled(context_menu.item_count - 1, cl.is_shelved())
+	context_menu.add_separator()
+	_add_context_item("New Changelist...", "Add", func():
+		_prompt_name("New Changelist", "", func(n): lfs_manager.create_changelist(n)))
+
+## Actions for the selected files. Each one applies to the files it makes sense
+## for, and says how many when that isn't all of them.
+func _build_context_menu(tree: Tree) -> void:
+	_clear_context_menu()
+	var rows := _selected_rows(tree)
+	if rows.is_empty():
+		return
+	var snapshot := lfs_manager.current_snapshot
+
+	# Keyed by path: a file can have both a staged and an unstaged row
+	var all := {}
+	var stage := {}
+	var unstage := {}
+	var check_out := {}
+	var release := {}
+	var hijack := {}
+	var move := {}
+	var discard := {}
+	for row in rows:
+		var item: GitTypes.FileStatusItem = row.get_metadata(0)
+		var path := item.path
+		all[path] = true
+		if tree == code_tree:
+			if item.staged_state == GitTypes.StagedState.STAGED:
+				unstage[path] = true
+			elif not item.submodule_dirty_only:
+				stage[path] = true
+				discard[path] = true
+		elif row.get_parent().get_metadata(0) is Dictionary:
+			# A file in a changelist
+			move[path] = true
+			if item.change_state != GitTypes.ChangeState.UNMODIFIED:
+				discard[path] = true
+			elif item.lock_state == GitTypes.LockState.LOCKED_BY_ME:
+				release[path] = true
+			if item.lock_state == GitTypes.LockState.HIJACKED and snapshot.can_lock_data() and item.lock_owner.is_empty():
+				check_out[path] = true
+		else:
+			# Locked by someone else
+			hijack[path] = true
+
+	var total := all.size()
+	_add_context_action("Stage", "Add", stage, total, func(p): lfs_manager.stage_paths(p))
+	_add_context_action("Unstage", "Remove", unstage, total, func(p): lfs_manager.unstage_paths(p))
+	_add_context_action("Check Out", "Lock", check_out, total, func(p): _in_turn(p, lfs_manager.checkout_file))
+	_add_context_action("Release Lock", "Unlock", release, total, func(p):
+		_in_turn(p, func(path, done): lfs_manager.unlock_file(path, false, done)))
+	_add_context_action("Hijack", "Edit", hijack, total, func(p): _in_turn(p, lfs_manager.hijack_file))
+	if not move.is_empty():
+		_add_move_submenu(PackedStringArray(move.keys()), total)
+	_add_context_action("Discard Changes...", "Reload", discard, total, _confirm_discard)
+
+	if context_menu.item_count > 0:
+		context_menu.add_separator()
+	if total == 1:
+		var item: GitTypes.FileStatusItem = rows[0].get_metadata(0)
+		if not item.res_path.is_empty() and FileAccess.file_exists(lfs_manager.cli.to_abs_path(item.path)):
+			_add_context_item("Open", "Load", func(): _open_file(item))
+			_add_context_item("Show in FileSystem", "Filesystem", func(): EditorInterface.select_file(item.res_path))
+	var listed := "\n".join(PackedStringArray(all.keys()))
+	_add_context_item("Copy Path" if total == 1 else "Copy Paths", "ActionCopy", func(): DisplayServer.clipboard_set(listed))
+
+func _add_context_item(label: String, icon_name: String, action: Callable) -> void:
+	context_menu.add_icon_item(_get_icon(icon_name), label, _context_actions.size())
+	_context_actions.append(action)
+
+## An item acting on `paths` (a set), left out when there are none
+func _add_context_action(label: String, icon_name: String, paths: Dictionary, total: int, action: Callable) -> void:
+	if paths.is_empty():
+		return
+	var list := PackedStringArray(paths.keys())
+	if list.size() < total:
+		label = "%s (%d of %d)" % [label, list.size(), total]
+	_add_context_item(label, icon_name, action.bind(list))
+
+func _add_move_submenu(paths: PackedStringArray, total: int) -> void:
+	var menu := PopupMenu.new()
+	var ids: Array[String] = []
+	for cl: Changelists.Changelist in lfs_manager.changelists.get_all():
+		if not cl.is_shelved():
+			menu.add_item(cl.name, ids.size())
+			ids.append(cl.id)
+	menu.add_separator()
+	menu.add_item("New Changelist...", 10000)
+	menu.id_pressed.connect(func(id: int):
+		if id == 10000:
+			_prompt_name("New Changelist", "", func(n):
+				lfs_manager.move_to_changelist(paths, lfs_manager.create_changelist(n)))
+		else:
+			lfs_manager.move_to_changelist(paths, ids[id])
+	)
+	var label := "Move to Changelist"
+	if paths.size() < total:
+		label += " (%d of %d)" % [paths.size(), total]
+	context_menu.add_submenu_node_item(label, menu)
+
+## Run action(path, callback) on one file after another, carrying on past failures
+func _in_turn(paths: PackedStringArray, action: Callable) -> void:
+	if paths.is_empty():
+		return
+	action.call(paths[0], func(_ok, _msg): _in_turn(paths.slice(1), action))
 
 # =========================================================================
 # DIALOGS
@@ -494,10 +769,17 @@ func _confirm_discard_file(path: String) -> void:
 	_confirm("Discard local changes to %s? This can't be undone." % path.get_file(), func():
 		lfs_manager.revert_file(path))
 
+func _confirm_discard(paths: PackedStringArray) -> void:
+	if paths.size() == 1:
+		_confirm_discard_file(paths[0])
+		return
+	_confirm("Discard local changes to %d files? New files are moved to the trash. This can't be undone." % paths.size(), func():
+		lfs_manager.revert_files(paths))
+
 func _confirm_discard_all() -> void:
 	var paths := PackedStringArray()
 	for f in lfs_manager.current_snapshot.working_files:
-		if not f.is_data:
+		if not f.is_data and not f.submodule_dirty_only:
 			paths.append(f.path)
 	if paths.is_empty():
 		return
@@ -512,19 +794,24 @@ func _confirm(text: String, on_ok: Callable) -> void:
 	dialog.confirmed.connect(on_ok)
 	_popup(dialog)
 
-func _on_item_double_clicked() -> void:
-	var selected = file_tree.get_selected()
+func _on_item_double_clicked(tree: Tree) -> void:
+	var selected := tree.get_selected()
 	if selected == null:
 		return
 	var meta = selected.get_metadata(0)
-	if meta is GitTypes.FileStatusItem and not meta.res_path.is_empty():
-		var res_p: String = meta.res_path
-		if ResourceLoader.exists(res_p):
-			var res = ResourceLoader.load(res_p)
-			if res != null:
-				EditorInterface.edit_resource(res)
-		elif FileAccess.file_exists(lfs_manager.cli.to_abs_path(meta.path)):
-			EditorInterface.select_file(res_p)
+	if meta is GitTypes.FileStatusItem:
+		_open_file(meta)
+
+func _open_file(item: GitTypes.FileStatusItem) -> void:
+	var res_p := item.res_path
+	if res_p.is_empty():
+		return
+	if ResourceLoader.exists(res_p):
+		var res = ResourceLoader.load(res_p)
+		if res != null:
+			EditorInterface.edit_resource(res)
+	elif FileAccess.file_exists(lfs_manager.cli.to_abs_path(item.path)):
+		EditorInterface.select_file(res_p)
 
 func _get_icon(icon_name: String) -> Texture2D:
 	if EditorInterface.get_editor_theme().has_icon(icon_name, "EditorIcons"):
