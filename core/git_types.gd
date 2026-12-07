@@ -168,6 +168,9 @@ class RepoSnapshot extends RefCounted:
 	var allow_lock_on_code_branches: bool = false
 	var primary_data_branch: String = ""     ## Where code-branch data work is submitted
 
+	var local_branches: PackedStringArray = []
+	var remote_branches: PackedStringArray = []  ## "<remote>/<name>", only those without a local branch
+
 	## Every data file to show in changelists: changed data files, plus files
 	## you've checked out but not changed yet
 	var data_files: Array[FileStatusItem] = []

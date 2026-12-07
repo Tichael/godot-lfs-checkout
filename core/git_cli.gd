@@ -739,6 +739,40 @@ func push_branch(branch: String) -> Dictionary:
 func switch_branch(branch: String) -> Dictionary:
 	return execute_git(PackedStringArray(["switch", branch]))
 
+## Local branches, and the remote branches with no local branch of the same name
+func get_branches() -> Dictionary:
+	var local := PackedStringArray()
+	var remote := PackedStringArray()
+	var res := execute_git(PackedStringArray(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]), false)
+	for ref: String in (res.output as String).split("\n", false):
+		if ref.begins_with("refs/heads/"):
+			local.append(ref.trim_prefix("refs/heads/"))
+		elif not ref.ends_with("/HEAD"):
+			remote.append(ref.trim_prefix("refs/remotes/"))
+	var without_local := PackedStringArray()
+	for ref in remote:
+		if not local.has(ref.substr(ref.find("/") + 1)):
+			without_local.append(ref)
+	return {"local": local, "remote": without_local}
+
+## A new branch from the current commit, keeping uncommitted changes
+func create_branch(branch: String) -> Dictionary:
+	if not execute_git(PackedStringArray(["check-ref-format", "--branch", branch]), false).success:
+		return result_fail("'%s' isn't a valid branch name" % branch)
+	return execute_git(PackedStringArray(["switch", "-c", branch]))
+
+## A local branch tracking "<remote>/<name>"
+func switch_to_remote_branch(ref: String) -> Dictionary:
+	return execute_git(PackedStringArray(["switch", "-c", ref.substr(ref.find("/") + 1), "--track", ref]))
+
+## Files that differ between two commits, as repo paths
+func get_changed_between(from: String, to: String) -> PackedStringArray:
+	var res := execute_git(PackedStringArray(["diff", "--name-only", "--no-renames", from, to]), false)
+	var paths := PackedStringArray()
+	for line in (res.output as String).split("\n", false):
+		paths.append(unquote(line))
+	return paths
+
 ## Bring the current branch up to date with its upstream, without merging or rebasing.
 ## Uses fetch + merge --ff-only rather than `git pull`, which follows pull.rebase
 ## and then refuses to run while there are local changes.
@@ -832,7 +866,12 @@ func fetch() -> Dictionary:
 func pull() -> Dictionary:
 	return execute_git(PackedStringArray(["pull"]))
 
+## Push the current branch. A branch that was never pushed gets its upstream set.
 func push() -> Dictionary:
+	var branch := get_current_branch()
+	if not branch.is_empty() and execute_git(PackedStringArray(["config", "branch.%s.merge" % branch]), false).output.is_empty():
+		var remote: String = execute_git(PackedStringArray(["config", "remote.pushDefault"]), false).output
+		return execute_git(PackedStringArray(["push", "-u", remote if not remote.is_empty() else "origin", branch]))
 	return execute_git(PackedStringArray(["push"]))
 
 ## Set or clear write permission on a file, without spawning a process

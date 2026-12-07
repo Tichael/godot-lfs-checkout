@@ -176,6 +176,22 @@ jobs:
           fi
 ```
 
+## Branches
+
+The branch name at the top of the Source Control dock opens a menu to switch
+branches, check out a remote branch, or create one from the current commit.
+Data branches are marked **(data)**.
+
+- Uncommitted changes come along to the new branch. Git refuses the switch if
+  it would overwrite one of them.
+- The addon saves open scenes before switching, then reloads those the switch
+  changed.
+- The first push of a new branch sets its upstream.
+
+Data is never committed to a code branch: the commit box refuses it, and
+submitting a changelist from a code branch commits to the primary data branch
+(see [Data work on a code branch](#data-work-on-a-code-branch)).
+
 ## Changelists
 
 Data files are organized in changelists in the Source Control dock. A file

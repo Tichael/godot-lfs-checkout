@@ -24,6 +24,7 @@ var is_refreshing: bool = false
 var _refresh_queued: bool = false
 var _pending_callbacks: Array[Callable] = []
 var _lockable_cache: Dictionary = {}  # repo path -> bool, main thread only
+var _running_ops := 0               # main thread only
 
 ## The addon folder as a repo path (e.g. "game/addons/lfs_checkout"), for the hook
 var addon_repo_dir: String = ""
@@ -115,6 +116,9 @@ func _build_snapshot_sync() -> GitTypes.RepoSnapshot:
 	snapshot.lfs_setup = cli.get_lfs_setup()
 	snapshot.allow_lock_on_code_branches = cli.get_allow_lock_on_code_branches()
 	snapshot.primary_data_branch = cli.get_primary_data_branch(snapshot.data_branches)
+	var branches := cli.get_branches()
+	snapshot.local_branches = branches.local
+	snapshot.remote_branches = branches.remote
 
 	# 1. Server locks
 	var lock_res := cli.get_lfs_locks(user.name, user.email)
@@ -263,12 +267,14 @@ func is_file_hijacked(path: String) -> bool:
 ## callback(success: bool, message: String)
 func _run_op(started_label: String, op_name: String, work: Callable, callback: Callable, ok_message: String = "") -> void:
 	operation_started.emit(started_label)
+	_running_ops += 1
 	WorkerThreadPool.add_task(func():
 		var res: Dictionary = work.call()
 		_finish_op.call_deferred(op_name, res, ok_message, callback)
 	)
 
 func _finish_op(op_name: String, res: Dictionary, ok_message: String, callback: Callable) -> void:
+	_running_ops -= 1
 	var success: bool = res.success
 	var message: String = ok_message if success and not ok_message.is_empty() else res.output
 	refresh_async(func(_s):
@@ -551,6 +557,54 @@ func pull(callback: Callable = Callable()) -> void:
 
 func fetch(callback: Callable = Callable()) -> void:
 	_run_op("Fetching remote", "Fetch", func(): return cli.fetch(), callback, "Fetched")
+
+# =========================================================================
+# BRANCHES
+# =========================================================================
+
+func switch_branch(branch: String, callback: Callable = Callable()) -> void:
+	_change_branch("Switch Branch", branch, func(): return cli.switch_branch(branch), callback)
+
+## Check out "<remote>/<name>" as a new local branch
+func switch_to_remote_branch(ref: String, callback: Callable = Callable()) -> void:
+	_change_branch("Switch Branch", ref, func(): return cli.switch_to_remote_branch(ref), callback)
+
+func create_branch(branch: String, callback: Callable = Callable()) -> void:
+	_change_branch("Create Branch", branch, func(): return cli.create_branch(branch), callback)
+
+## Uncommitted changes come along to the new branch; git refuses the switch if it
+## would overwrite one of them. Refused while another operation runs, since a
+## submit may be switching branches itself.
+func _change_branch(op_name: String, branch: String, action: Callable, callback: Callable) -> void:
+	if _running_ops > 0:
+		_fail_now(op_name, "Wait for the current operation to finish, then try again.", callback)
+		return
+	if Engine.is_editor_hint():
+		EditorInterface.save_all_scenes()
+	var changed := []  # an Array, so both lambdas share it
+	_run_op("Switching to " + branch, op_name, func():
+		if cli.is_merge_in_progress():
+			return cli.result_fail("Finish or abort the merge before changing branches.")
+		var before: String = cli.execute_git(PackedStringArray(["rev-parse", "HEAD"]), false).output
+		var res: Dictionary = action.call()
+		if res.success:
+			changed.append_array(cli.get_changed_between(before, "HEAD"))
+		return res
+	, func(ok, msg):
+		if ok:
+			_reload_from_disk(changed)
+		if callback.is_valid():
+			callback.call(ok, msg)
+	, "Switched to " + branch)
+
+## Show what a branch switch changed on disk, including in open scenes
+func _reload_from_disk(changed: Array) -> void:
+	_rescan_filesystem()
+	if not Engine.is_editor_hint():
+		return
+	for scene in EditorInterface.get_open_scenes():
+		if changed.has(cli.to_repo_path(scene)) and FileAccess.file_exists(scene):
+			EditorInterface.reload_scene_from_path(scene)
 
 # =========================================================================
 # CHANGELISTS
