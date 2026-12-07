@@ -9,6 +9,7 @@ extends VBoxContainer
 ## Each has its own tab.
 
 const GitTypes = preload("../core/git_types.gd")
+const GitCLI = preload("../core/git_cli.gd")
 const LFSManager = preload("../core/lfs_manager.gd")
 const Changelists = preload("../core/changelists.gd")
 const HijackWarningBanner = preload("components/hijack_warning_banner.gd")
@@ -21,7 +22,8 @@ const COLOR_MUTED := Color(0.6, 0.6, 0.6)
 var lfs_manager: LFSManager
 
 # UI Elements
-var branch_label: Label
+var branch_button: MenuButton
+var _branch_actions: Array[Callable] = []  # indexed by branch menu item id
 var refresh_btn: Button
 var fetch_btn: Button
 var pull_btn: Button
@@ -29,6 +31,7 @@ var push_btn: Button
 var new_changelist_btn: Button
 
 var workflow_label: Label
+var data_branch_label: Label
 var hijack_banner: HijackWarningBanner
 var commit_box: CommitBox
 var tabs: TabContainer
@@ -93,11 +96,15 @@ func _build_ui() -> void:
 	header.add_theme_constant_override("separation", 4)
 	add_child(header)
 
-	branch_label = Label.new()
-	branch_label.text = "🌿 main"
-	branch_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	branch_label.clip_text = true
-	header.add_child(branch_label)
+	branch_button = MenuButton.new()
+	branch_button.flat = true
+	branch_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	branch_button.about_to_popup.connect(_build_branch_menu)
+	branch_button.get_popup().id_pressed.connect(func(id: int): _branch_actions[id].call())
+	branch_button.text = "🌿 main"
+	branch_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	branch_button.clip_text = true
+	header.add_child(branch_button)
 
 	refresh_btn = _header_button(header, "Reload", "Refresh status and locks")
 	refresh_btn.pressed.connect(_on_refresh_pressed)
@@ -108,11 +115,8 @@ func _build_ui() -> void:
 	push_btn = _header_button(header, "MoveUp", "Push commits")
 	push_btn.pressed.connect(func(): lfs_manager.push())
 
-	# 2. Data workflow status (branch rules, bypass, hook)
-	workflow_label = Label.new()
-	workflow_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	workflow_label.visible = false
-	add_child(workflow_label)
+	# 2. Warnings that concern the whole clone (bypass, hook, Git LFS)
+	workflow_label = _notice_label(self)
 
 	# 3. Hijack warning banner
 	hijack_banner = HijackWarningBanner.new()
@@ -133,6 +137,8 @@ func _build_ui() -> void:
 
 	# Data: changelists and others' locks
 	var data_page := _tab_page("Data")
+	data_branch_label = _notice_label(data_page)
+	data_branch_label.add_theme_color_override("font_color", COLOR_WARN)
 	new_changelist_btn = Button.new()
 	new_changelist_btn.text = "New Changelist"
 	new_changelist_btn.icon = _get_icon("Add")
@@ -147,6 +153,13 @@ func _build_ui() -> void:
 	context_menu = PopupMenu.new()
 	context_menu.id_pressed.connect(func(id: int): _context_actions[id].call())
 	add_child(context_menu)
+
+func _notice_label(parent: Control) -> Label:
+	var label := Label.new()
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.visible = false
+	parent.add_child(label)
+	return label
 
 func _tab_page(title: String) -> VBoxContainer:
 	var page := VBoxContainer.new()
@@ -195,7 +208,7 @@ func _on_op_completed(op_name: String, success: bool, msg: String) -> void:
 		return
 	push_warning("LFS Checkout: %s failed: %s" % [op_name, msg])
 	# These can leave things to sort out by hand; say so in a dialog
-	if op_name in ["Commit", "Submit", "Shelve", "Unshelve"]:
+	if op_name in ["Commit", "Submit", "Shelve", "Unshelve", "Switch Branch", "Create Branch"]:
 		var dialog := AcceptDialog.new()
 		dialog.title = op_name + " Failed"
 		dialog.dialog_text = msg
@@ -214,6 +227,7 @@ func _on_snapshot_updated(snapshot: GitTypes.RepoSnapshot) -> void:
 func _update_workflow_label(snapshot: GitTypes.RepoSnapshot) -> void:
 	var lines := PackedStringArray()
 	var color := COLOR_WARN
+	data_branch_label.visible = snapshot.is_repo and not snapshot.can_commit_data()
 	if not snapshot.is_repo:
 		workflow_label.visible = false
 		return
@@ -223,9 +237,9 @@ func _update_workflow_label(snapshot: GitTypes.RepoSnapshot) -> void:
 	elif not snapshot.on_data_branch:
 		var target := snapshot.primary_data_branch if not snapshot.primary_data_branch.is_empty() else ", ".join(snapshot.data_branches)
 		if snapshot.allow_lock_on_code_branches:
-			lines.append("Code branch: you can check out data here. Submitting a changelist commits it to %s." % target)
+			data_branch_label.text = "Code branch: you can check out data here. Submitting a changelist commits it to %s." % target
 		else:
-			lines.append("Code branch: data can't be checked out here (data branches: %s). Hijack files to try changes locally." % ", ".join(snapshot.data_branches))
+			data_branch_label.text = "Code branch: data can't be checked out here (data branches: %s). Hijack files to try changes locally." % ", ".join(snapshot.data_branches)
 	match snapshot.hook_state:
 		"foreign":
 			lines.append("⚠ Another pre-commit hook is installed, so commits made outside the editor aren't checked. See the Output panel to add the check to it.")
@@ -247,18 +261,21 @@ func _update_workflow_label(snapshot: GitTypes.RepoSnapshot) -> void:
 
 func _update_branch_header(snapshot: GitTypes.RepoSnapshot) -> void:
 	if not snapshot.is_repo:
-		branch_label.text = "Not a git repository"
-		branch_label.tooltip_text = ""
+		branch_button.text = "Not a git repository"
+		branch_button.tooltip_text = ""
 		pull_btn.text = ""
 		push_btn.text = ""
 		return
-	branch_label.tooltip_text = "Couldn't read LFS locks:\n" + snapshot.lock_error if not snapshot.lock_error.is_empty() else ""
+	branch_button.tooltip_text = "Switch or create a branch"
+	if not snapshot.lock_error.is_empty():
+		branch_button.tooltip_text += "\n\nCouldn't read LFS locks:\n" + snapshot.lock_error
 	var b_str = "🌿 %s" % (snapshot.branch_name if not snapshot.branch_name.is_empty() else "detached")
 	if not snapshot.lock_error.is_empty():
 		b_str += " ⚠"
 	if snapshot.ahead_count > 0 or snapshot.behind_count > 0:
 		b_str += " [↑%d ↓%d]" % [snapshot.ahead_count, snapshot.behind_count]
-	branch_label.text = b_str
+	b_str += " ▾"
+	branch_button.text = b_str
 	pull_btn.text = str(snapshot.behind_count) if snapshot.behind_count > 0 else ""
 	push_btn.text = str(snapshot.ahead_count) if snapshot.ahead_count > 0 else ""
 
@@ -508,6 +525,41 @@ func _selected_or(path: String) -> PackedStringArray:
 	return paths if paths.has(path) else PackedStringArray([path])
 
 # =========================================================================
+# BRANCH MENU
+# =========================================================================
+
+func _build_branch_menu() -> void:
+	var menu := branch_button.get_popup()
+	menu.clear()
+	_branch_actions.clear()
+	var snapshot := lfs_manager.current_snapshot
+	if not snapshot.is_repo:
+		return
+
+	for branch in snapshot.local_branches:
+		var current := branch == snapshot.branch_name
+		var label := branch
+		if GitCLI.branch_matches(branch, snapshot.data_branches):
+			label += "  (data)"
+		menu.add_radio_check_item(label, _branch_actions.size())
+		menu.set_item_checked(menu.item_count - 1, current)
+		_branch_actions.append(func():
+			if not current:
+				lfs_manager.switch_branch(branch))
+
+	if not snapshot.remote_branches.is_empty():
+		menu.add_separator("Remote")
+		for ref in snapshot.remote_branches:
+			menu.add_item(ref, _branch_actions.size())
+			_branch_actions.append(func(): lfs_manager.switch_to_remote_branch(ref))
+
+	menu.add_separator()
+	menu.add_item("New Branch...", _branch_actions.size())
+	_branch_actions.append(func():
+		var from := snapshot.branch_name if not snapshot.branch_name.is_empty() else "the current commit"
+		_prompt_name("New Branch from %s" % from, "", func(n): lfs_manager.create_branch(n), "Branch name, e.g. feature/jump"))
+
+# =========================================================================
 # CONTEXT MENU
 # =========================================================================
 
@@ -707,12 +759,12 @@ func _on_move_menu_id(id: int) -> void:
 	if id >= 0 and id < all.size():
 		lfs_manager.move_to_changelist(paths, all[id].id)
 
-func _prompt_name(title: String, initial: String, on_ok: Callable) -> void:
+func _prompt_name(title: String, initial: String, on_ok: Callable, placeholder := "Changelist name") -> void:
 	var dialog := ConfirmationDialog.new()
 	dialog.title = title
 	var edit := LineEdit.new()
 	edit.text = initial
-	edit.placeholder_text = "Changelist name"
+	edit.placeholder_text = placeholder
 	edit.custom_minimum_size = Vector2(320, 0)
 	dialog.add_child(edit)
 	dialog.register_text_enter(edit)
