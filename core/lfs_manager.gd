@@ -136,6 +136,15 @@ func _publish(prune: bool = false) -> void:
 	_sort_files(_local)
 	current_snapshot = _local
 
+	# As below, but this doesn't depend on the locks
+	if prune and _running_ops == 0 and not _reading_local:
+		var edited := {}
+		for entry in _local.entries:
+			edited[entry.path] = true
+		for p in changelists.shelved_paths():
+			edited[p] = true
+		changelists.prune_loaded(edited)
+
 	# Not during an operation, which may have stashed files or switched branches, and
 	# not while the status is outdated or it's unknown which files are checked out
 	if prune and _running_ops == 0 and not _reading_local and _lock_error.is_empty():
@@ -398,6 +407,7 @@ func checkout_files(paths: PackedStringArray, callback: Callable = Callable(), c
 		return
 	var described := _describe(repo_paths)
 	var locked := []  # an Array, so both lambdas share it
+	var loaded_blobs := {}  # shared too
 	_run_op("Checking out " + described, "Lock File", func():
 		var branch := cli.get_current_branch()
 		var data_config := cli.get_data_config()
@@ -425,9 +435,14 @@ func checkout_files(paths: PackedStringArray, callback: Callable = Callable(), c
 						continue
 					loaded.append(p)
 				"stale_modified":
-					errors.append("A newer version of %s is on %s, and your local edits are based on an older one. Revert them, or save a copy and reapply them after checking out." % [p, base])
+					errors.append("A newer version of %s is on %s, and loading it would overwrite your local copy or its .import file. Revert them, or save a copy and reapply your edits after checking out." % [p, base])
 					continue
 			to_lock.append(p)
+		if not loaded.is_empty():
+			var with_imports := loaded.duplicate()
+			for p in loaded:
+				with_imports.append(p + ".import")
+			loaded_blobs.merge(cli.get_blobs(base, with_imports).blobs)
 
 		var res := cli.lock_files(to_lock)
 		locked.append_array(res.locked)
@@ -440,6 +455,7 @@ func checkout_files(paths: PackedStringArray, callback: Callable = Callable(), c
 		result.locked = res.locked
 		return result
 	, func(ok, msg):
+		changelists.set_loaded(loaded_blobs)
 		if not changelist_id.is_empty() and not locked.is_empty():
 			changelists.assign(PackedStringArray(locked.map(func(lock): return lock.path)), changelist_id)
 		if callback.is_valid():
@@ -806,10 +822,13 @@ func move_to_changelist(paths: PackedStringArray, id: String) -> void:
 ##
 ## On a data branch (or with the bypass on), this happens on the current branch.
 ## On a code branch, the addon switches to the primary data branch for it:
-##   1. stash every other local change, so it can't block the switch
+##   1. stash every local change, so none can block the switch: the changelist's
+##      files in one stash, everything else in another
 ##   2. switch to the data branch and fast-forward it
-##   3. commit, push, unlock
-##   4. switch back and restore the stashed changes
+##   3. check that the edits are based on its version of each file, and put the
+##      changelist's files back exactly as they were
+##   4. commit, push, unlock
+##   5. switch back and restore the other changes
 ## If a step fails, it stops and puts things back as far as it safely can.
 ## callback(success: bool, message: String)
 func submit_changelist(id: String, message: String, callback: Callable = Callable()) -> void:
@@ -859,6 +878,7 @@ func submit_changelist(id: String, message: String, callback: Callable = Callabl
 		"original": s.branch_name,
 		"target": s.branch_name if direct else s.primary_data_branch,
 		"name": cl.name,
+		"loaded": changelists.get_loaded(),
 	}
 	if Engine.is_editor_hint():
 		EditorInterface.save_all_scenes()
@@ -896,8 +916,15 @@ func _submit_work(plan: Dictionary) -> Dictionary:
 		return _unlock_submitted(plan, "Submitted '%s' to %s" % [plan.name, plan.target])
 
 	# Code branch: submit from the data branch, then come back.
-	# First stash everything else that's changed. Read it now: saving the open scenes
-	# may have changed files since the last refresh.
+	# First set every change aside. Unstage the changelist's files, so that the stash
+	# of the other changes doesn't include them.
+	if cli.is_merge_in_progress():
+		return cli.result_fail("Finish or abort the merge before submitting.")
+	_report_progress("Submitting %s: setting your changes aside" % plan.name)
+	var unstaged := cli.unstage_paths(plan.to_commit)
+	if not unstaged.success:
+		return unstaged
+	# Read the status now: saving the open scenes may have changed files since the last refresh
 	var status := cli.get_status()
 	if not status.success:
 		return cli.result_fail("Couldn't read git status")
@@ -905,57 +932,97 @@ func _submit_work(plan: Dictionary) -> Dictionary:
 	for entry in status.entries:
 		if not plan.to_commit.has(entry.path):
 			others.append(entry.path)
-	var stash_sha := ""
+	var others_sha := ""
 	if not others.is_empty():
-		_report_progress("Submitting %s: setting other changes aside" % plan.name)
 		var stash := cli.stash_paths("lfs-checkout: other changes while submitting " + plan.name, others)
 		if not stash.success:
 			return cli.result_fail("Couldn't set your other changes aside:\n" + stash.output)
-		stash_sha = stash.output
+		others_sha = stash.output
+
+	var mine := cli.stash_paths("lfs-checkout: submitting " + plan.name, plan.to_commit)
+	var mine_sha: String = mine.output if mine.success else ""
+	if mine_sha.is_empty():
+		var reason: String = "'%s' has no changes to submit" % plan.name if mine.success else "Couldn't set the changelist's files aside:\n" + mine.output
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, reason))
+
+	var base_res := cli.get_blobs("HEAD", plan.to_commit)
+	if not base_res.success:
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, base_res.output, mine_sha))
+	var base: Dictionary = base_res.blobs
+	base.merge(plan.loaded, true)
 
 	_report_progress("Submitting %s: switching to %s" % [plan.name, plan.target])
 	var switched := cli.switch_branch(plan.target)
 	if not switched.success:
-		return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't switch to %s:\n%s" % [plan.target, switched.output]))
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, "Couldn't switch to %s:\n%s" % [plan.target, switched.output], mine_sha))
 
 	if not cli.get_data_base_ref(true, plan.target).is_empty():
 		var pulled := cli.pull_fast_forward()
 		if not pulled.success:
-			return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't update %s from the server:\n%s" % [plan.target, pulled.output]))
+			return cli.result_fail(_return_from_submit(plan.original, others_sha, "Couldn't update %s from the server:\n%s" % [plan.target, pulled.output], mine_sha))
+
+	# Putting the files back replaces the data branch's versions, so never do it for
+	# edits that started from another version: that would undo someone's work
+	var latest := cli.get_blobs("HEAD", plan.to_commit)
+	if not latest.success:
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, latest.output, mine_sha))
+	var outdated := PackedStringArray()
+	for p: String in plan.to_commit:
+		if latest.blobs.get(p, "") != base.get(p, "") or cli.is_inside_file(p):
+			outdated.append(p)
+	if not outdated.is_empty():
+		return cli.result_fail(_return_from_submit(plan.original, others_sha,
+			"Your edits to these files aren't based on the version on %s. Save a copy, revert them, release their locks, check them out again and reapply your edits:\n  %s" % [plan.target, "\n  ".join(outdated)], mine_sha))
 
 	_report_progress("Submitting %s: committing" % plan.name)
-	var committed := cli.commit_paths(plan.message, plan.to_commit)
+	var files := cli.get_stash_files(mine_sha)
+	var written := cli.write_stash_files(mine_sha, files) if files.success else cli.result_fail("Couldn't read the stash")
+	if not written.success:
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, "Couldn't put the changelist's files on %s:\n%s" % [plan.target, written.output], mine_sha, plan.to_commit))
+	var committed := cli.commit_paths(plan.message, files.changed + files.added + files.deleted)
 	if not committed.success:
-		return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't commit on %s:\n%s" % [plan.target, committed.output]))
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, "Couldn't commit on %s:\n%s" % [plan.target, committed.output], mine_sha, plan.to_commit))
+	cli.drop_stash(mine_sha)
 
 	_report_progress("Submitting %s: pushing" % plan.name)
 	var pushed := cli.push_branch(plan.target)
 	if not pushed.success:
-		return cli.result_fail(_return_from_submit(plan.original, stash_sha, PENDING_PREFIX + "the push failed. Submit again to retry:\n" + pushed.output))
+		return cli.result_fail(_return_from_submit(plan.original, others_sha, PENDING_PREFIX + "the push failed. Submit again to retry:\n" + pushed.output))
 
 	var unlocked := _unlock_submitted(plan, "Submitted '%s' to %s" % [plan.name, plan.target])
 	_report_progress("Submitting %s: switching back to %s" % [plan.name, plan.original])
-	var msg := _return_from_submit(plan.original, stash_sha, unlocked.output)
-	var back_ok: bool = cli.get_current_branch() == plan.original and (stash_sha.is_empty() or cli.find_stash(stash_sha).is_empty())
+	var msg := _return_from_submit(plan.original, others_sha, unlocked.output)
+	var back_ok: bool = cli.get_current_branch() == plan.original and (others_sha.is_empty() or cli.find_stash(others_sha).is_empty())
 	var result := cli.result_ok(msg) if unlocked.success and back_ok else cli.result_fail(msg)
 	result.unlocked = unlocked.unlocked
 	result.cleaned = plan.to_commit
 	return result
 
 ## Switch back to the original branch and restore the stashed changes.
-## Returns message, plus what to do if either step failed.
-func _return_from_submit(original: String, stash_sha: String, message: String) -> String:
+## mine_sha: the stash with the changelist's files, when they aren't committed
+## written: the changelist's files that may have been put back on the data branch
+## Returns message, plus what to do if a step failed.
+func _return_from_submit(original: String, others_sha: String, message: String, mine_sha: String = "", written: PackedStringArray = []) -> String:
+	var stashes := []  # [stash, what's in it]
+	if not mine_sha.is_empty():
+		stashes.append([mine_sha, "The changelist's files"])
+	if not others_sha.is_empty():
+		stashes.append([others_sha, "Your other changes"])
+
 	if cli.get_current_branch() != original:
-		var back := cli.switch_branch(original)
+		# The stash has these, and they would block the switch
+		var back := cli.reset_files(written) if not written.is_empty() else cli.result_ok()
+		if back.success:
+			back = cli.switch_branch(original)
 		if not back.success:
 			message += "\n\nYou're still on %s: switching back to %s failed:\n%s" % [cli.get_current_branch(), original, back.output]
-			if not stash_sha.is_empty():
-				message += "\nYour other changes are in the stash (%s). Run `git stash pop` once you're back on %s." % [stash_sha.left(8), original]
+			for stash in stashes:
+				message += "\n%s are in the stash (%s). Once you're back on %s, run `git stash pop` to restore them." % [stash[1], stash[0].left(8), original]
 			return message
-	if not stash_sha.is_empty():
-		var popped := cli.pop_stash(stash_sha)
+	for stash in stashes:
+		var popped := cli.pop_stash(stash[0])
 		if not popped.success:
-			message += "\n\nYour other changes couldn't be restored and are still in the stash (%s):\n%s" % [stash_sha.left(8), popped.output]
+			message += "\n\n%s couldn't be restored and are still in the stash (%s):\n%s" % [stash[1], stash[0].left(8), popped.output]
 	return message
 
 ## The last step of a submit: release the locks, and say what's now committed
@@ -995,6 +1062,8 @@ func shelve_changelist(id: String, callback: Callable = Callable()) -> void:
 		var res := cli.stash_paths("lfs-checkout: shelved " + cl_name, paths)
 		if not res.success:
 			return res
+		if res.output.is_empty():
+			return cli.result_fail("'%s' has no changes to shelve" % cl_name)
 		sha[0] = res.output
 		# The restored files: writable if you hold the lock, read-only otherwise
 		for p in paths:
