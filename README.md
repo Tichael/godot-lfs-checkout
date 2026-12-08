@@ -80,6 +80,21 @@ API), it warns and pushes anyway. With `true`, the push fails instead, so
 nobody pushes over someone else's lock by accident. The addon never changes a
 value that's already set, including `false`, at any config level.
 
+### SSH remotes
+
+For an SSH remote, Git LFS first tries to do everything over SSH, then falls
+back to HTTPS if the server refuses. The refused attempt slows down every
+command that talks to the server. When the project is opened, the addon checks
+for this with a lock query. If the server refuses pure SSH but answers over
+HTTPS, the addon tells Git LFS to go straight to HTTPS, in the local config:
+
+```sh
+git config lfs.ssh://git@example.com/team/game.git.sshtransfer never
+```
+
+It never changes a value that's already set at any config level. If you enable
+pure SSH on the server later, remove the value with `git config --unset`.
+
 ## Data branches
 
 A lock only stops two people from pushing the same file at once. It doesn't
@@ -242,7 +257,19 @@ Right-click a file in the FileSystem dock:
 | **[Hijacked]** | Changed without the lock | Promote to Check Out, Revert |
 | **[Untracked]** / **[Added]** | New file, not in the repo yet; no lock needed | Move to Changelist, Discard |
 
-Status refreshes when the editor regains focus and every 60 seconds.
+Status refreshes after each action and each save, when the editor regains focus,
+and every 60 seconds. The line under the branch name shows what's running.
+
+### Saving a file that isn't checked out
+
+Godot can't save over a read-only file, and may show the scene as saved anyway.
+So when you save a scene or resource you haven't checked out, the addon hijacks
+it first and the save goes through. A dialog then offers to check it out, and to
+pick its changelist. If someone else has the lock, or data can't be checked out
+on this branch, the file stays hijacked.
+
+To always hijack without asking, tick **Don't ask again** in the dialog, or turn
+off **Ask To Check Out On Save** in **Editor > Editor Settings > Lfs Checkout**.
 
 ## License
 

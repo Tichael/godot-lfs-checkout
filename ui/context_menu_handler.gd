@@ -33,8 +33,7 @@ func _popup_menu(paths: PackedStringArray) -> void:
 		if lock == null and not is_hijacked:
 			if can_lock:
 				add_context_menu_item("Check Out (Git LFS Lock)", func(_p):
-					for p in paths:
-						lfs_manager.checkout_file(p)
+					lfs_manager.checkout_files(paths)
 				, _get_theme_icon("Lock"))
 				_add_changelist_submenu("Check Out to Changelist", paths, true)
 			else:
@@ -45,8 +44,7 @@ func _popup_menu(paths: PackedStringArray) -> void:
 
 		if is_locked_by_me:
 			add_context_menu_item("Unlock (Release Server Lock)", func(_p):
-				for p in paths:
-					lfs_manager.unlock_file(p)
+				lfs_manager.unlock_files(paths)
 			, _get_theme_icon("Unlock"))
 
 		if is_locked_by_other:
@@ -57,15 +55,13 @@ func _popup_menu(paths: PackedStringArray) -> void:
 		# 2. Hijack: make writable locally without the lock
 		if not is_locked_by_me and not is_hijacked:
 			add_context_menu_item("Hijack File (Make Writable Locally)", func(_p):
-				for p in paths:
-					lfs_manager.hijack_file(p)
+				lfs_manager.hijack_files(paths)
 			, _get_theme_icon("Edit"))
 
 		# 3. Promote a hijack to a real checkout
 		if is_hijacked and not is_locked_by_other and can_lock:
 			add_context_menu_item("Promote Hijack to Check Out", func(_p):
-				for p in paths:
-					lfs_manager.checkout_file(p)
+				lfs_manager.checkout_files(paths)
 			, _get_theme_icon("Lock"))
 
 	# 4. Revert / discard
@@ -106,8 +102,7 @@ func _add_changelist_submenu(label: String, paths: PackedStringArray, checkout: 
 	menu.id_pressed.connect(func(index: int):
 		var target: String = ids[index]
 		if checkout:
-			for p in paths:
-				lfs_manager.checkout_file(p, Callable(), target)
+			lfs_manager.checkout_files(paths, Callable(), target)
 		else:
 			lfs_manager.move_to_changelist(paths, target)
 	)

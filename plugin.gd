@@ -7,6 +7,7 @@ const FileSystemDecorator = preload("ui/filesystem_decorator.gd")
 const ContextMenuHandler = preload("ui/context_menu_handler.gd")
 const SourceControlDock = preload("ui/source_control_dock.gd")
 const GitGraphPanel = preload("ui/git_graph_panel.gd")
+const SaveHandler = preload("ui/save_handler.gd")
 
 var lfs_manager: LFSManager
 var repo_watcher: RepoWatcher
@@ -15,6 +16,7 @@ var context_menu_handler: ContextMenuHandler
 var sc_dock: SourceControlDock
 var graph_panel: GitGraphPanel
 var graph_bottom_btn: Button
+var save_handler: SaveHandler
 
 func _enter_tree() -> void:
 	# 1. Initialize Core Manager
@@ -46,7 +48,14 @@ func _enter_tree() -> void:
 	graph_bottom_btn = add_control_to_bottom_panel(graph_panel, "Git Graph")
 	graph_panel.setup(lfs_manager)
 
-	# 7. Add Tools Menu Actions
+	# 7. Let read-only files be saved, and refresh after a save
+	save_handler = SaveHandler.new()
+	add_child(save_handler)
+	save_handler.setup(lfs_manager)
+	scene_saved.connect(save_handler.on_saved)
+	resource_saved.connect(save_handler.on_saved)
+
+	# 8. Add Tools Menu Actions
 	add_tool_menu_item("Source Control: Open Git Graph", Callable(self, "_on_menu_open_graph"))
 	add_tool_menu_item("Source Control: Refresh Status & Locks", Callable(self, "_on_menu_refresh_locks"))
 	add_tool_menu_item("Source Control: Sync (Pull)", Callable(self, "_on_menu_sync"))
@@ -60,6 +69,7 @@ func _enter_tree() -> void:
 	lfs_manager.ensure_hook()
 	lfs_manager.check_lfs_setup()
 	lfs_manager.ensure_locksverify()
+	lfs_manager.ensure_ssh_transfer()
 	lfs_manager.refresh_async()
 
 const MENU_BYPASS := "Source Control: Toggle Data Branch Bypass..."
@@ -114,6 +124,11 @@ func _on_menu_toggle_bypass() -> void:
 	EditorInterface.get_base_control().add_child(dialog)
 	dialog.popup_centered()
 
+## Godot calls this right before it saves a scene
+func _apply_changes() -> void:
+	if save_handler != null:
+		save_handler.ensure_hooked()
+
 func _exit_tree() -> void:
 	# Remove Menu Items
 	remove_tool_menu_item("Source Control: Open Git Graph")
@@ -140,6 +155,14 @@ func _exit_tree() -> void:
 		remove_control_from_docks(sc_dock)
 		sc_dock.queue_free()
 		sc_dock = null
+
+	# Stop handling saves
+	if save_handler != null:
+		scene_saved.disconnect(save_handler.on_saved)
+		resource_saved.disconnect(save_handler.on_saved)
+		save_handler.cleanup()
+		save_handler.queue_free()
+		save_handler = null
 
 	# Cleanup Decorator
 	if fs_decorator != null:

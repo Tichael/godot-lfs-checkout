@@ -17,6 +17,7 @@ const BATCH_SIZE := 200
 
 var project_dir: String = ""    ## Absolute, no trailing slash
 var repo_root: String = ""      ## Absolute, no trailing slash; empty if not a repo
+var _lfs_found := false
 var project_prefix: String = "" ## Project folder relative to repo root, "" or ending with "/"
 
 func _init(base_dir: String = ""):
@@ -98,14 +99,14 @@ func _run(args: PackedStringArray, merge_stderr: bool) -> Dictionary:
 	stderr.close()
 
 	var exit_code := OS.get_process_exit_code(pid)
-	var out_str := out_bytes.get_string_from_utf8()
-	if merge_stderr and not err_bytes.is_empty():
-		out_str += err_bytes.get_string_from_utf8()
-	out_str = out_str.replace("\r\n", "\n")
+	var out_str := out_bytes.get_string_from_utf8().replace("\r\n", "\n")
+	var err_str := err_bytes.get_string_from_utf8().replace("\r\n", "\n")
+	var raw := out_str + err_str if merge_stderr else out_str
 	return {
 		"exit_code": exit_code,
-		"output": out_str.strip_edges(),
-		"raw": out_str,
+		"output": raw.strip_edges(),
+		"raw": raw,
+		"stderr": err_str.strip_edges(),
 		"success": exit_code == 0
 	}
 
@@ -118,17 +119,27 @@ func _drain(pipe: FileAccess, into: PackedByteArray) -> bool:
 	return true
 
 func result_ok(message: String = "") -> Dictionary:
-	return {"exit_code": 0, "output": message, "raw": message, "success": true}
+	return {"exit_code": 0, "output": message, "raw": message, "stderr": "", "success": true}
 
 func result_fail(message: String) -> Dictionary:
-	return {"exit_code": 1, "output": message, "raw": message, "success": false}
+	return {"exit_code": 1, "output": message, "raw": message, "stderr": message, "success": false}
 
-## Git user.name and user.email
-func get_user_info() -> Dictionary:
-	return {
-		"name": execute_git(PackedStringArray(["config", "user.name"]), false).output,
-		"email": execute_git(PackedStringArray(["config", "user.email"]), false).output,
-	}
+## The config values a refresh needs, in one git run: {name, email, bypass, filter_ok}
+func get_config_state() -> Dictionary:
+	var state := {"name": "", "email": "", "bypass": OS.get_environment(BYPASS_ENV) == "1", "filter_ok": false}
+	var res := execute_git(PackedStringArray(["config", "--get-regexp", "^(user\\.(name|email)|filter\\.lfs\\.(process|smudge)|lfs-checkout\\.bypass)$"]), false)
+	var bypass := false
+	# "<key> <value>", keys in lower case. The last value of a key wins.
+	for line: String in (res.raw as String).split("\n", false):
+		var key := line.get_slice(" ", 0)
+		var value := line.substr(key.length() + 1).strip_edges()
+		match key:
+			"user.name": state.name = value
+			"user.email": state.email = value
+			BYPASS_CONFIG: bypass = value.to_lower() in ["true", "yes", "on", "1"]
+			_: state.filter_ok = state.filter_ok or not value.is_empty()
+	state.bypass = state.bypass or bypass
+	return state
 
 ## Undo git's C-style quoting of unusual paths, e.g. "a\"b" or "tab\there" or octal bytes.
 ## With core.quotepath=false, non-ASCII stays unquoted and only control characters,
@@ -171,10 +182,11 @@ static func unquote(path: String) -> String:
 
 ## Parsed `git status --porcelain=v2 --branch`.
 ## Returns {success, branch: {head, upstream, ahead, behind}, entries: [{path, orig_path, index, work, submodule_dirty_only}]}
+## Never takes the index lock, so a refresh can't make another git command fail.
 ## index/work codes use v1 letters: " " unchanged, M, A, D, R, C, U, ? untracked.
 func get_status() -> Dictionary:
 	var result := {"success": false, "branch": {"head": "", "upstream": "", "ahead": 0, "behind": 0}, "entries": []}
-	var res := execute_git(PackedStringArray(["status", "--porcelain=v2", "--branch", "--untracked-files=all"]), false)
+	var res := execute_git(PackedStringArray(["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=all"]), false)
 	if not res.success:
 		return result
 	result.success = true
@@ -236,7 +248,9 @@ func _entry(path: String, orig_path: String, xy: String, sub: String = "N...") -
 ## Query LFS locks. Returns {success, error, locks: Array[LockRecord]}.
 ## Uses --verify so the server says which locks are ours. Falls back to comparing
 ## the owner with git user.name/email when the server doesn't support verify.
-func get_lfs_locks(user_name: String, user_email: String) -> Dictionary:
+## check_empty: with --json, Git LFS reports no locks when it can't reach the server.
+## Ask again without it when there are none, to tell the two apart.
+func get_lfs_locks(user_name: String, user_email: String, check_empty: bool = true) -> Dictionary:
 	var locks: Array[GitTypes.LockRecord] = []
 	var result := {"success": false, "error": "", "locks": locks}
 
@@ -247,6 +261,11 @@ func get_lfs_locks(user_name: String, user_email: String) -> Dictionary:
 			locks.append(_lock_from_json(item, true))
 		for item in data.get("theirs", []):
 			locks.append(_lock_from_json(item, false))
+		if locks.is_empty() and check_empty:
+			res = execute_git(PackedStringArray(["lfs", "locks", "--verify"]), false)
+			if not res.success:
+				result.error = res.stderr
+				return result
 		result.success = true
 		return result
 
@@ -260,7 +279,7 @@ func get_lfs_locks(user_name: String, user_email: String) -> Dictionary:
 		result.success = true
 		return result
 
-	result.error = execute_git(PackedStringArray(["lfs", "locks", "--json"])).output
+	result.error = res.stderr if not res.stderr.is_empty() else "git lfs locks failed"
 	return result
 
 func _lock_from_json(item, is_mine: bool) -> GitTypes.LockRecord:
@@ -316,17 +335,26 @@ const BYPASS_ENV := "LFS_CHECKOUT_BYPASS"
 const BYPASS_CONFIG := "lfs-checkout.bypass"
 const HOOK_MARKER := "# Installed by LFS Checkout"
 
-## Branch patterns where data can be committed. Defaults to main and master.
-func get_data_branches() -> PackedStringArray:
-	var res := execute_git(PackedStringArray(["config", "-f", repo_root + "/" + DATA_CONFIG_FILE, "--get-all", "lfs-checkout.dataBranch"]), false)
+## The settings in .lfscheckout, as {branches, allow_lock_on_code_branches}:
+## - branches: patterns where data can be committed. Defaults to main and master.
+## - allow_lock_on_code_branches: files can be checked out on code branches (they
+##   still can't be committed there). Off by default.
+func get_data_config() -> Dictionary:
 	var patterns := PackedStringArray()
-	if res.success:
-		for line in (res.output as String).split("\n", false):
-			if not line.strip_edges().is_empty():
-				patterns.append(line.strip_edges())
+	var allow := false
+	var path := repo_root + "/" + DATA_CONFIG_FILE
+	if FileAccess.file_exists(path):
+		var res := execute_git(PackedStringArray(["config", "-f", path, "--get-regexp", "^lfs-checkout\\."]), false)
+		for line: String in (res.raw as String).split("\n", false):
+			var key := line.get_slice(" ", 0)
+			var value := line.substr(key.length() + 1).strip_edges()
+			if key == "lfs-checkout.databranch" and not value.is_empty():
+				patterns.append(value)
+			elif key == "lfs-checkout.allowlockoncodebranches":
+				allow = value.to_lower() in ["true", "yes", "on", "1"]
 	if patterns.is_empty():
 		patterns.append_array(DEFAULT_DATA_BRANCHES)
-	return patterns
+	return {"branches": patterns, "allow_lock_on_code_branches": allow}
 
 static func branch_matches(branch: String, patterns: PackedStringArray) -> bool:
 	if branch.is_empty():
@@ -388,22 +416,17 @@ func get_staged_data_paths() -> Dictionary:
 	res.paths = data
 	return res
 
-## Whether files can be checked out on code branches (they still can't be committed there).
-## Off by default; set `allowLockOnCodeBranches = true` in .lfscheckout.
-func get_allow_lock_on_code_branches() -> bool:
-	var res := execute_git(PackedStringArray(["config", "-f", repo_root + "/" + DATA_CONFIG_FILE, "--bool", "lfs-checkout.allowLockOnCodeBranches"]), false)
-	return res.success and res.output == "true"
-
 func _ref_exists(ref: String) -> bool:
 	return execute_git(PackedStringArray(["rev-parse", "-q", "--verify", ref + "^{commit}"]), false).success
 
 ## The data branch that code-branch work is submitted to: the first data branch
 ## (without wildcards) that exists locally or on a remote. "" if none.
-func get_primary_data_branch(patterns: PackedStringArray) -> String:
+## refs: full ref names, from get_branches()
+static func get_primary_data_branch(patterns: PackedStringArray, refs: PackedStringArray) -> String:
 	for p in patterns:
 		if p.contains("*") or p.contains("?") or p.contains("["):
 			continue
-		if _ref_exists("refs/heads/" + p) or _ref_exists("refs/remotes/origin/" + p):
+		if refs.has("refs/heads/" + p) or refs.has("refs/remotes/origin/" + p):
 			return p
 	return ""
 
@@ -421,19 +444,23 @@ func get_data_base_ref(on_data_branch: bool, primary: String) -> String:
 		return "origin/" + primary
 	return primary if _ref_exists("refs/heads/" + primary) else ""
 
-## Whether the local file is based on the latest version in base_ref. Fetches first.
-## Returns "ok", "stale_clean" (newer version available, no local edits) or
+## Which files aren't based on the latest version in base_ref. Fetches first.
+## Returns path -> "stale_clean" (newer version available, no local edits) or
 ## "stale_modified" (newer version available, and the local copy has edits).
-func check_freshness(path: String, base_ref: String) -> String:
+## Up-to-date files aren't listed.
+func get_stale_files(repo_paths: PackedStringArray, base_ref: String) -> Dictionary:
+	var stale := {}
 	if base_ref.is_empty():
-		return "ok"
-	execute_git(PackedStringArray(["fetch", "-q"]), false)
-	var repo_path := to_repo_path(path)
+		return stale
+	# With submodule.recurse on, a plain fetch also contacts every submodule's server
+	execute_git(PackedStringArray(["fetch", "-q", "--no-recurse-submodules"]), false)
 	# HEAD...ref: only changes made on the base side since the merge base
-	if execute_git(PackedStringArray(["diff", "--quiet", "HEAD..." + base_ref, "--", repo_path]), false).exit_code != 1:
-		return "ok"
-	var modified: bool = execute_git(PackedStringArray(["diff", "--quiet", "HEAD", "--", repo_path]), false).exit_code == 1
-	return "stale_modified" if modified else "stale_clean"
+	var newer := get_changed_between("HEAD..." + base_ref)
+	for p in repo_paths:
+		if newer.has(p):
+			var modified: bool = execute_git(PackedStringArray(["--literal-pathspecs", "diff", "--quiet", "HEAD", "--", p]), false).exit_code == 1
+			stale[p] = "stale_modified" if modified else "stale_clean"
+	return stale
 
 ## Put base_ref's version of a file (and its .import file) in the working tree
 func restore_from(base_ref: String, path: String) -> Dictionary:
@@ -449,11 +476,20 @@ func has_unpushed_commits(path: String) -> bool:
 	return res.success and not res.output.is_empty()
 
 func _hooks_dir() -> String:
-	var res := execute_git(PackedStringArray(["rev-parse", "--git-path", "hooks"]), false)
-	if not res.success:
-		return ""
-	var dir: String = res.output.replace("\\", "/")
-	return dir if dir.is_absolute_path() else repo_root + "/" + dir
+	return get_git_paths(PackedStringArray(["hooks"]))[0]
+
+## Absolute paths of files in the git folder, "" for each if git fails
+func get_git_paths(names: PackedStringArray) -> PackedStringArray:
+	var args := PackedStringArray(["rev-parse"])
+	for n in names:
+		args.append_array(["--git-path", n])
+	var res := execute_git(args, false)
+	var lines: PackedStringArray = (res.output as String).split("\n")
+	var paths := PackedStringArray()
+	for i in names.size():
+		var path := lines[i].replace("\\", "/") if res.success and i < lines.size() else ""
+		paths.append(path if path.is_empty() or path.is_absolute_path() else repo_root + "/" + path)
+	return paths
 
 ## The pre-commit hook the addon installs. It runs the addon's hook script,
 ## so updating the addon updates the check.
@@ -472,8 +508,9 @@ func _hook_stub(addon_repo_dir: String) -> String:
 	])
 
 ## "installed", "outdated", "missing", or "foreign" (a hook the addon didn't install)
-func get_hook_state(addon_repo_dir: String) -> String:
-	var dir := _hooks_dir()
+## hooks_dir: the hooks folder, if you already have it
+func get_hook_state(addon_repo_dir: String, hooks_dir: String = "") -> String:
+	var dir := hooks_dir if not hooks_dir.is_empty() else _hooks_dir()
 	if dir.is_empty():
 		return "missing"
 	var path := dir + "/pre-commit"
@@ -519,18 +556,19 @@ const LFS_HOOKS: PackedStringArray = ["pre-push", "post-checkout", "post-commit"
 ## - missing_hooks: LFS hooks that don't exist
 ## - foreign_hooks: hooks that exist but don't run git lfs (never overwritten)
 func get_lfs_setup() -> Dictionary:
+	return build_lfs_setup(get_config_state().filter_ok, _hooks_dir())
+
+## The same, from a filter state and hooks folder you already have
+func build_lfs_setup(filter_ok: bool, dir: String) -> Dictionary:
+	# Once found, Git LFS isn't looked for again: it doesn't go away while the editor runs
+	if not _lfs_found:
+		_lfs_found = _run(PackedStringArray(["lfs", "version"]), false).success
 	var setup := {
-		"lfs_found": _run(PackedStringArray(["lfs", "version"]), false).success,
-		"filter_ok": false,
+		"lfs_found": _lfs_found,
+		"filter_ok": filter_ok,
 		"missing_hooks": PackedStringArray(),
 		"foreign_hooks": PackedStringArray(),
 	}
-	for key in ["filter.lfs.process", "filter.lfs.smudge"]:
-		var res := execute_git(PackedStringArray(["config", "--get", key]), false)
-		if res.success and not res.output.is_empty():
-			setup.filter_ok = true
-			break
-	var dir := _hooks_dir()
 	for hook in LFS_HOOKS:
 		var path := dir + "/" + hook
 		if dir.is_empty() or not FileAccess.file_exists(path):
@@ -664,17 +702,55 @@ func ensure_locksverify() -> Dictionary:
 		return result_ok()
 	return result_ok("Set locksverify to true, so pushes fail when their LFS locks can't be verified: " + ", ".join(changed))
 
+## Stop Git LFS from trying the pure SSH protocol on servers that refuse it.
+##
+## For an SSH remote, Git LFS first tries to do everything over SSH, then falls back
+## to SSH for signing in and HTTPS for the rest. Where the server refuses the first,
+## that costs a wasted connection on every command. This sets
+## lfs.<ssh url>.sshtransfer to never in the local config, but only once the server
+## has refused pure SSH and answered over HTTPS. Never overrides an explicit value.
+## The output lists the remotes that were changed, or is empty if none were.
+func ensure_ssh_transfer() -> Dictionary:
+	var changed := PackedStringArray()
+	for remote: String in (execute_git(PackedStringArray(["remote"]), false).output as String).split("\n", false):
+		var url := to_ssh_url(execute_git(PackedStringArray(["remote", "get-url", remote]), false).output)
+		# Same URL matching as Git LFS. Exit code 1: unset at every level.
+		if url.is_empty() or execute_git(PackedStringArray(["config", "--get-urlmatch", "lfs.sshtransfer", url]), false).exit_code != 1:
+			continue
+		# Only the trace tells which protocol was used. An alias runs in a shell, so the
+		# variable is set for this one command and not for the whole editor.
+		var probe := execute_git(PackedStringArray(["-c",
+			"alias.lfs-checkout-probe=!GIT_TRACE=1 git lfs locks --json --limit=1 --remote='%s' 2>&1" % remote.replace("'", "'\\''"),
+			"lfs-checkout-probe"]))
+		var refused: int = probe.output.find("pure SSH protocol connection failed")
+		if refused < 0 or probe.output.find("HTTP: 200", refused) < 0:
+			continue
+		var res := execute_git(PackedStringArray(["config", "--local", "lfs.%s.sshtransfer" % url, "never"]))
+		if not res.success:
+			return result_fail("Couldn't set lfs.<url>.sshtransfer: " + res.output)
+		changed.append(url)
+	if changed.is_empty():
+		return result_ok()
+	return result_ok("The server doesn't support Git LFS over pure SSH, so Git LFS won't try it first anymore (set sshtransfer to never): " + ", ".join(changed))
+
+## A remote URL as ssh://, the way Git LFS matches it in config, or "" if it doesn't use SSH
+static func to_ssh_url(url: String) -> String:
+	for scheme: String in ["ssh://", "git+ssh://", "ssh+git://"]:
+		if url.begins_with(scheme):
+			return "ssh://" + url.trim_prefix(scheme)
+	# user@host:path. A single letter before the colon is a Windows drive.
+	var colon := url.find(":")
+	if colon < 2 or url.contains("://") or url.left(colon).contains("/") or url.left(colon).contains("\\"):
+		return ""
+	return "ssh://%s/%s" % [url.left(colon), url.substr(colon + 1).trim_prefix("/")]
+
 # =========================================================================
 # CHANGELISTS: commits, stashes and branch switches limited to a set of files
 # =========================================================================
 
 ## Folder for the addon's local state (changelists), inside .git so it's never committed
 func get_state_dir() -> String:
-	var res := execute_git(PackedStringArray(["rev-parse", "--git-path", "lfs-checkout"]), false)
-	if not res.success:
-		return ""
-	var dir: String = res.output.replace("\\", "/")
-	return dir if dir.is_absolute_path() else repo_root + "/" + dir
+	return get_git_paths(PackedStringArray(["lfs-checkout"]))[0]
 
 ## Write paths to a NUL-separated pathspec file, so any number of paths with any
 ## characters can be passed with --pathspec-from-file --pathspec-file-nul
@@ -739,12 +815,14 @@ func push_branch(branch: String) -> Dictionary:
 func switch_branch(branch: String) -> Dictionary:
 	return execute_git(PackedStringArray(["switch", branch]))
 
-## Local branches, and the remote branches with no local branch of the same name
+## Local branches, the remote branches with no local branch of the same name, and
+## the full names of all their refs
 func get_branches() -> Dictionary:
 	var local := PackedStringArray()
 	var remote := PackedStringArray()
 	var res := execute_git(PackedStringArray(["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]), false)
-	for ref: String in (res.output as String).split("\n", false):
+	var refs: PackedStringArray = (res.output as String).split("\n", false)
+	for ref in refs:
 		if ref.begins_with("refs/heads/"):
 			local.append(ref.trim_prefix("refs/heads/"))
 		elif not ref.ends_with("/HEAD"):
@@ -753,7 +831,7 @@ func get_branches() -> Dictionary:
 	for ref in remote:
 		if not local.has(ref.substr(ref.find("/") + 1)):
 			without_local.append(ref)
-	return {"local": local, "remote": without_local}
+	return {"local": local, "remote": without_local, "refs": refs}
 
 ## A new branch from the current commit, keeping uncommitted changes
 func create_branch(branch: String) -> Dictionary:
@@ -765,9 +843,9 @@ func create_branch(branch: String) -> Dictionary:
 func switch_to_remote_branch(ref: String) -> Dictionary:
 	return execute_git(PackedStringArray(["switch", "-c", ref.substr(ref.find("/") + 1), "--track", ref]))
 
-## Files that differ between two commits, as repo paths
-func get_changed_between(from: String, to: String) -> PackedStringArray:
-	var res := execute_git(PackedStringArray(["diff", "--name-only", "--no-renames", from, to]), false)
+## Files that differ in a commit range ("a..b" or "a...b"), as repo paths
+func get_changed_between(commits: String) -> PackedStringArray:
+	var res := execute_git(PackedStringArray(["diff", "--name-only", "--no-renames", commits, "--"]), false)
 	var paths := PackedStringArray()
 	for line in (res.output as String).split("\n", false):
 		paths.append(unquote(line))
@@ -786,25 +864,78 @@ func pull_fast_forward() -> Dictionary:
 # ACTIONS
 # =========================================================================
 
-## Lock an LFS file (check out)
-func lock_file(path: String) -> Dictionary:
-	var repo_path := to_repo_path(path)
-	var res := execute_git(PackedStringArray(["lfs", "lock", "--", repo_path]))
-	if res.success:
-		set_file_writable(repo_path, true)
+## Lock LFS files (check out). Carries on past files that fail.
+## The result also has "locked", the new locks as Array[LockRecord].
+func lock_files(repo_paths: PackedStringArray) -> Dictionary:
+	var locked: Array[GitTypes.LockRecord] = []
+	var errors := PackedStringArray()
+	for run in _run_lock_command(PackedStringArray(["lfs", "lock", "--json"]), repo_paths):
+		for item in run.items:
+			if item is Dictionary and item.has("id"):
+				locked.append(_lock_from_json(item, true))
+		if not run.res.success:
+			errors.append(run.res.stderr)
+	for lock in locked:
+		set_file_writable(lock.path, true)
+	var res := result_ok() if errors.is_empty() else result_fail("\n".join(errors))
+	res.locked = locked
 	return res
 
-## Unlock an LFS file
-func unlock_file(path: String, force: bool = false) -> Dictionary:
-	var repo_path := to_repo_path(path)
-	var args := PackedStringArray(["lfs", "unlock"])
+## Unlock LFS files. Carries on past files that fail.
+## The result also has "unlocked", the paths that were released.
+func unlock_files(repo_paths: PackedStringArray, force: bool = false) -> Dictionary:
+	var unlocked := PackedStringArray()
+	var errors := PackedStringArray()
+	var args := PackedStringArray(["lfs", "unlock", "--json"])
 	if force:
 		args.append("--force")
-	args.append_array(["--", repo_path])
-	var res := execute_git(args)
-	if res.success and is_path_lockable(repo_path):
-		set_file_writable(repo_path, false)
+	for run in _run_lock_command(args, repo_paths):
+		var explained := false
+		for item in run.items:
+			if not item is Dictionary:
+				continue
+			if item.get("unlocked", false):
+				# Git LFS before 3.2 leaves the path out, but then there's only one
+				unlocked.append(str(item.get("path", run.paths[0])).replace("\\", "/"))
+			elif item.has("reason"):
+				explained = true
+				errors.append("%s: %s" % [item.get("path", run.paths[0]), item.reason])
+		if not run.res.success and not explained:
+			errors.append(run.res.stderr)
+	var lockable := check_lockable_attributes(unlocked)
+	for p in unlocked:
+		if lockable.get(p, false):
+			set_file_writable(p, false)
+	var res := result_ok() if errors.is_empty() else result_fail("\n".join(errors))
+	res.unlocked = unlocked
 	return res
+
+## Run a lock or unlock command, as [{paths, res, items}]. All the files go in one
+## process, which signs in to the server once. Running one process per file in
+## parallel isn't safe: they would overwrite each other's local lock cache.
+func _run_lock_command(args: PackedStringArray, repo_paths: PackedStringArray) -> Array[Dictionary]:
+	var runs: Array[Dictionary] = []
+	for i in range(0, repo_paths.size(), BATCH_SIZE):
+		var paths := repo_paths.slice(i, mini(i + BATCH_SIZE, repo_paths.size()))
+		var res := execute_git(args + PackedStringArray(["--"]) + paths, false)
+		var items := _json_items(res.output)
+		if items.is_empty() and not res.success and paths.size() > 1 and res.stderr.to_lower().contains("usage"):
+			# Older Git LFS versions take one path at a time
+			for p in paths:
+				res = execute_git(args + PackedStringArray(["--", p]), false)
+				runs.append({"paths": PackedStringArray([p]), "res": res, "items": _json_items(res.output)})
+			continue
+		runs.append({"paths": paths, "res": res, "items": items})
+	return runs
+
+## Git LFS prints a list, or a single object in older versions
+static func _json_items(text: String) -> Array:
+	if text.is_empty():
+		return []
+	var json := JSON.new()
+	if json.parse(text) != OK:
+		return []
+	return json.data if json.data is Array else [json.data]
 
 ## Hijack a file: make it writable locally without taking the server lock
 func hijack_file(path: String) -> Dictionary:
