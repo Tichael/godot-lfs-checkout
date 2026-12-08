@@ -12,6 +12,8 @@ const Changelists = preload("changelists.gd")
 signal snapshot_updated(snapshot: GitTypes.RepoSnapshot)
 signal operation_started(op_name: String)
 signal operation_completed(op_name: String, success: bool, message: String)
+## What the running operation is doing, "" once nothing is running
+signal progress_changed(text: String)
 signal hijacked_staged_detected(hijacked_items: Array[GitTypes.FileStatusItem])
 ## Git LFS isn't fully set up in this clone. fixable: install_lfs() can fix part of it.
 signal lfs_setup_problem(problems: PackedStringArray, fixable: bool)
@@ -19,10 +21,17 @@ signal lfs_setup_problem(problems: PackedStringArray, fixable: bool)
 var cli: GitCLI
 var changelists: Changelists
 var current_snapshot: GitTypes.RepoSnapshot
-var is_refreshing: bool = false
 
-var _refresh_queued: bool = false
-var _pending_callbacks: Array[Callable] = []
+# The local status and the server locks are refreshed separately: the status is quick
+# to read, the locks need the server. All of this is main thread only.
+var _local: GitTypes.RepoSnapshot   # null until the first status is read
+var _reading_local := false
+var _local_queued := false
+var _locks: Dictionary = {}         # repo path -> LockRecord
+var _locks_known := false           # the first lock query has finished
+var _lock_error := ""
+var _reading_locks := false
+var _locks_queued := false
 var _lockable_cache: Dictionary = {}  # repo path -> bool, main thread only
 var _running_ops := 0               # main thread only
 
@@ -45,44 +54,98 @@ func _init(base_dir: String = ""):
 # REFRESH
 # =========================================================================
 
-## Refresh status, locks and lock states in the background.
-## If a refresh is already running, another one runs after it, and callback(snapshot)
-## is called once the up-to-date snapshot is ready.
-func refresh_async(callback: Callable = Callable()) -> void:
-	if callback.is_valid():
-		_pending_callbacks.append(callback)
-	if is_refreshing:
-		_refresh_queued = true
-		return
-	_start_refresh()
+## Refresh the local status and the server locks in the background
+func refresh_async() -> void:
+	refresh_local()
+	refresh_locks()
 
-func _start_refresh() -> void:
-	is_refreshing = true
-	_refresh_queued = false
-	operation_started.emit("Refreshing Status")
+## Read the git status again. If it's already being read, it's read once more
+## afterwards, since the result may miss the latest change.
+func refresh_local() -> void:
+	if _reading_local:
+		_local_queued = true
+		return
+	_note_refresh_started()
+	_reading_local = true
+	_local_queued = false
 	WorkerThreadPool.add_task(func():
-		var snapshot := _build_snapshot_sync()
-		_on_snapshot_ready.call_deferred(snapshot)
+		_on_local_ready.call_deferred(_read_local_sync())
 	)
 
-func _on_snapshot_ready(snapshot: GitTypes.RepoSnapshot) -> void:
-	is_refreshing = false
-	if _refresh_queued:
-		# Something changed while this snapshot was being built; it may be stale.
-		_start_refresh()
+## Ask the server for the locks again
+func refresh_locks() -> void:
+	if _reading_locks:
+		_locks_queued = true
 		return
+	_note_refresh_started()
+	_reading_locks = true
+	_locks_queued = false
+	# An empty answer only needs checking when it would change something
+	var check_empty := not _locks_known or not _locks.is_empty() or not _lock_error.is_empty()
+	WorkerThreadPool.add_task(func():
+		var res := {"success": true, "error": "", "locks": []}
+		if cli.is_repo():
+			var config := cli.get_config_state()
+			res = cli.get_lfs_locks(config.name, config.email, check_empty)
+		_on_locks_ready.call_deferred(res)
+	)
 
-	current_snapshot = snapshot
+func _note_refresh_started() -> void:
+	if not _reading_local and not _reading_locks:
+		operation_started.emit("Refreshing Status")
+
+func _note_refresh_done() -> void:
+	if not _reading_local and not _reading_locks:
+		operation_completed.emit("Refresh", true, "Status updated")
+
+func _on_local_ready(snapshot: GitTypes.RepoSnapshot) -> void:
+	_reading_local = false
+	if _local_queued:
+		# Something changed while the status was being read; it may be stale.
+		refresh_local()
+		return
+	_local = snapshot
 	_lockable_cache.clear()
-	# Forget changelist assignments for files that are no longer changed or checked out
-	var live := {}
-	for f in snapshot.data_files:
-		live[f.path] = true
-	for p in changelists.shelved_paths():
-		live[p] = true
-	changelists.prune(live)
+	_publish(true)
+	_note_refresh_done()
+
+func _on_locks_ready(res: Dictionary) -> void:
+	_reading_locks = false
+	if _locks_queued:
+		# A lock was taken or released since; this list may not have it.
+		refresh_locks()
+		return
+	# When the query fails, the last known locks are a better guess than none
+	_lock_error = "" if res.success else res.error
+	if res.success:
+		_locks.clear()
+		for lock: GitTypes.LockRecord in res.locks:
+			_locks[lock.path] = lock
+	_locks_known = true
+	_publish(true)
+	_note_refresh_done()
+
+## Show the latest status and locks. Waits for the first of each: without the locks,
+## every checked out file would look hijacked.
+## prune: forget changelist assignments for files that are no longer changed or checked out
+func _publish(prune: bool = false) -> void:
+	if _local == null or not _locks_known:
+		return
+	_local.active_server_locks = _locks.duplicate()
+	_local.lock_error = _lock_error
+	_sort_files(_local)
+	current_snapshot = _local
+
+	# Not during an operation, which may have stashed files or switched branches, and
+	# not while the status is outdated or it's unknown which files are checked out
+	if prune and _running_ops == 0 and not _reading_local and _lock_error.is_empty():
+		var live := {}
+		for f in current_snapshot.data_files:
+			live[f.path] = true
+		for p in changelists.shelved_paths():
+			live[p] = true
+		changelists.prune(live)
 	snapshot_updated.emit(current_snapshot)
-	operation_completed.emit("Refresh", true, "Status updated")
 
 	var staged_hijacked: Array[GitTypes.FileStatusItem] = []
 	for f in current_snapshot.staged_files:
@@ -91,40 +154,47 @@ func _on_snapshot_ready(snapshot: GitTypes.RepoSnapshot) -> void:
 	if not staged_hijacked.is_empty():
 		hijacked_staged_detected.emit(staged_hijacked)
 
-	var callbacks := _pending_callbacks.duplicate()
-	_pending_callbacks.clear()
-	for cb in callbacks:
-		if cb.is_valid():
-			cb.call(current_snapshot)
+## Show what an operation did, without waiting for a refresh. res can have:
+## - locked: Array[LockRecord], locks it took
+## - unlocked: PackedStringArray, locks it released
+## - cleaned: PackedStringArray, files that no longer have local changes
+func _apply_result(res: Dictionary) -> void:
+	var locked: Array = res.get("locked", [])
+	var unlocked: PackedStringArray = res.get("unlocked", PackedStringArray())
+	for lock: GitTypes.LockRecord in locked:
+		_locks[lock.path] = lock
+	for p in unlocked:
+		_locks.erase(p)
+	if _reading_locks and not (locked.is_empty() and unlocked.is_empty()):
+		_locks_queued = true
+	var cleaned: PackedStringArray = res.get("cleaned", PackedStringArray())
+	if _local != null and not cleaned.is_empty():
+		_local.entries = _local.entries.filter(func(e): return not cleaned.has(e.path))
 
+## Everything in a snapshot except the locks and the file lists.
 ## Runs on a worker thread. Only touches `cli` and the new snapshot.
-func _build_snapshot_sync() -> GitTypes.RepoSnapshot:
+func _read_local_sync() -> GitTypes.RepoSnapshot:
 	var snapshot := GitTypes.RepoSnapshot.new()
 	snapshot.is_repo = cli.is_repo()
 	if not snapshot.is_repo:
 		return snapshot
 
-	var user := cli.get_user_info()
-	snapshot.current_user_name = user.name
-	snapshot.current_user_email = user.email
-
-	# 0. Data workflow state
-	snapshot.data_branches = cli.get_data_branches()
-	snapshot.bypass_enabled = cli.is_bypass_enabled()
-	snapshot.merge_in_progress = cli.is_merge_in_progress()
-	snapshot.hook_state = cli.get_hook_state(addon_repo_dir)
-	snapshot.lfs_setup = cli.get_lfs_setup()
-	snapshot.allow_lock_on_code_branches = cli.get_allow_lock_on_code_branches()
-	snapshot.primary_data_branch = cli.get_primary_data_branch(snapshot.data_branches)
+	# 1. Data workflow state
+	var config := cli.get_config_state()
+	snapshot.current_user_name = config.name
+	snapshot.current_user_email = config.email
+	snapshot.bypass_enabled = config.bypass
+	var data_config := cli.get_data_config()
+	snapshot.data_branches = data_config.branches
+	snapshot.allow_lock_on_code_branches = data_config.allow_lock_on_code_branches
+	var git_paths := cli.get_git_paths(PackedStringArray(["hooks", "MERGE_HEAD"]))
+	snapshot.hook_state = cli.get_hook_state(addon_repo_dir, git_paths[0])
+	snapshot.lfs_setup = cli.build_lfs_setup(config.filter_ok, git_paths[0])
+	snapshot.merge_in_progress = FileAccess.file_exists(git_paths[1])
 	var branches := cli.get_branches()
 	snapshot.local_branches = branches.local
 	snapshot.remote_branches = branches.remote
-
-	# 1. Server locks
-	var lock_res := cli.get_lfs_locks(user.name, user.email)
-	snapshot.lock_error = lock_res.error
-	for lock in lock_res.locks:
-		snapshot.active_server_locks[lock.path] = lock
+	snapshot.primary_data_branch = GitCLI.get_primary_data_branch(snapshot.data_branches, branches.refs)
 
 	# 2. Working tree and index status
 	var status := cli.get_status()
@@ -133,21 +203,30 @@ func _build_snapshot_sync() -> GitTypes.RepoSnapshot:
 	snapshot.ahead_count = status.branch.ahead
 	snapshot.behind_count = status.branch.behind
 	snapshot.on_data_branch = GitCLI.branch_matches(snapshot.branch_name, snapshot.data_branches)
+	snapshot.entries = status.entries
 
-	# 3. Lockable attribute for every changed or locked path, and for the asset
-	#    each changed .import file belongs to
+	# 3. Lockable attribute for every changed path, and for the asset each changed
+	#    .import file belongs to
 	var to_check := PackedStringArray()
 	for entry in status.entries:
 		to_check.append(entry.path)
 		if (entry.path as String).ends_with(".import"):
 			to_check.append((entry.path as String).trim_suffix(".import"))
-	for l_path in snapshot.active_server_locks:
-		if not to_check.has(l_path):
-			to_check.append(l_path)
 	snapshot.lockable = cli.check_lockable_attributes(to_check)
+	return snapshot
 
-	# 4. File items
-	for entry in status.entries:
+## Work out the file lists of a snapshot from its changed files and its locks.
+## Makes new lists, so one that's being read elsewhere doesn't change.
+func _sort_files(snapshot: GitTypes.RepoSnapshot) -> void:
+	var staged: Array[GitTypes.FileStatusItem] = []
+	var working: Array[GitTypes.FileStatusItem] = []
+	var hijacked: Array[GitTypes.FileStatusItem] = []
+	var by_others: Array[GitTypes.FileStatusItem] = []
+	var data: Array[GitTypes.FileStatusItem] = []
+	var changed := {}
+
+	# 1. Changed files
+	for entry in snapshot.entries:
 		var p: String = entry.path
 		var is_new: bool = entry.index == "?" or entry.index == "A"
 
@@ -183,46 +262,45 @@ func _build_snapshot_sync() -> GitTypes.RepoSnapshot:
 			var staged_item := item.duplicate_item()
 			staged_item.staged_state = GitTypes.StagedState.STAGED
 			staged_item.change_state = _code_to_change_state(entry.index)
-			snapshot.staged_files.append(staged_item)
+			staged.append(staged_item)
 
 		if entry.work != " ":
 			var work_item := item.duplicate_item()
 			work_item.staged_state = GitTypes.StagedState.UNSTAGED
 			if work_item.lock_state == GitTypes.LockState.HIJACKED:
-				snapshot.hijacked_files.append(work_item)
+				hijacked.append(work_item)
 			else:
-				snapshot.working_files.append(work_item)
+				working.append(work_item)
 
-		snapshot.changed_files[p] = item
+		changed[p] = item
 		if item.is_data:
-			snapshot.data_files.append(item)
+			data.append(item)
 
-	# 5. Files locked by others, whether or not they're changed locally.
+	# 2. Files locked by others, whether or not they're changed locally.
 	#    Files you've checked out but not changed yet go in the changelists.
 	for l_path in snapshot.active_server_locks:
 		var l: GitTypes.LockRecord = snapshot.active_server_locks[l_path]
-		if l.is_mine:
-			if not snapshot.changed_files.has(l_path):
-				var mine := GitTypes.FileStatusItem.new()
-				mine.path = l_path
-				mine.res_path = cli.to_res_path(l_path)
-				mine.is_lockable = true
-				mine.is_data = true
-				mine.lock_state = GitTypes.LockState.LOCKED_BY_ME
-				mine.lock_owner = l.owner
-				mine.lock_id = l.id
-				snapshot.data_files.append(mine)
+		if l.is_mine and changed.has(l_path):
 			continue
-		var other_item := GitTypes.FileStatusItem.new()
-		other_item.path = l_path
-		other_item.res_path = cli.to_res_path(l_path)
-		other_item.is_lockable = true
-		other_item.lock_state = GitTypes.LockState.LOCKED_BY_OTHER
-		other_item.lock_owner = l.owner
-		other_item.lock_id = l.id
-		snapshot.locked_by_other_files.append(other_item)
+		var item := GitTypes.FileStatusItem.new()
+		item.path = l_path
+		item.res_path = cli.to_res_path(l_path)
+		item.is_lockable = true
+		item.is_data = l.is_mine
+		item.lock_state = GitTypes.LockState.LOCKED_BY_ME if l.is_mine else GitTypes.LockState.LOCKED_BY_OTHER
+		item.lock_owner = l.owner
+		item.lock_id = l.id
+		if l.is_mine:
+			data.append(item)
+		else:
+			by_others.append(item)
 
-	return snapshot
+	snapshot.staged_files = staged
+	snapshot.working_files = working
+	snapshot.hijacked_files = hijacked
+	snapshot.locked_by_other_files = by_others
+	snapshot.data_files = data
+	snapshot.changed_files = changed
 
 func _code_to_change_state(code: String) -> GitTypes.ChangeState:
 	match code:
@@ -262,12 +340,14 @@ func is_file_hijacked(path: String) -> bool:
 # ACTIONS
 # =========================================================================
 
-## Run work() on a worker thread, refresh, then report on the main thread.
+## Run work() on a worker thread, then report on the main thread. What the result says
+## it did (see _apply_result) shows right away; the rest shows once the status is read again.
 ## work() must return a result Dictionary from GitCLI.
 ## callback(success: bool, message: String)
 func _run_op(started_label: String, op_name: String, work: Callable, callback: Callable, ok_message: String = "") -> void:
 	operation_started.emit(started_label)
 	_running_ops += 1
+	progress_changed.emit(started_label)
 	WorkerThreadPool.add_task(func():
 		var res: Dictionary = work.call()
 		_finish_op.call_deferred(op_name, res, ok_message, callback)
@@ -277,69 +357,129 @@ func _finish_op(op_name: String, res: Dictionary, ok_message: String, callback: 
 	_running_ops -= 1
 	var success: bool = res.success
 	var message: String = ok_message if success and not ok_message.is_empty() else res.output
-	refresh_async(func(_s):
-		operation_completed.emit(op_name, success, message)
-		if callback.is_valid():
-			callback.call(success, message)
-	)
+	_apply_result(res)
+	if _running_ops == 0:
+		progress_changed.emit("")
+	operation_completed.emit(op_name, success, message)
+	if callback.is_valid():
+		callback.call(success, message)
+	_publish()
+	refresh_local()
+	# A failure may come from a lock that isn't known here yet
+	if not success or op_name in ["Fetch", "Pull"]:
+		refresh_locks()
+
+## Say what the running operation is doing. Can be called from its worker thread.
+func _report_progress(text: String) -> void:
+	_emit_progress.call_deferred(text)
+
+func _emit_progress(text: String) -> void:
+	if _running_ops > 0:
+		progress_changed.emit(text)
 
 func _fail_now(op_name: String, message: String, callback: Callable) -> void:
 	operation_completed.emit(op_name, false, message)
 	if callback.is_valid():
 		callback.call(false, message)
 
-## Check out (lock) a file on the LFS server, optionally into a changelist.
+func checkout_file(path: String, callback: Callable = Callable(), changelist_id: String = "") -> void:
+	checkout_files(PackedStringArray([path]), callback, changelist_id)
+
+## Check out (lock) files on the LFS server, optionally into a changelist.
+## Files that can't be checked out don't stop the others.
 ##
 ## On a data branch: only when you have the latest version of the file.
 ## On a code branch: only when .lfscheckout allows it. The data will be submitted
 ## to the primary data branch, so the file must match that branch on the server.
 ## If your copy is unchanged and older, it's replaced with the latest version first.
-func checkout_file(path: String, callback: Callable = Callable(), changelist_id: String = "") -> void:
-	var repo_path := cli.to_repo_path(path)
-	_run_op("Locking " + repo_path, "Lock File", func():
+func checkout_files(paths: PackedStringArray, callback: Callable = Callable(), changelist_id: String = "") -> void:
+	var repo_paths := _to_repo_paths(paths)
+	if repo_paths.is_empty():
+		return
+	var described := _describe(repo_paths)
+	var locked := []  # an Array, so both lambdas share it
+	_run_op("Checking out " + described, "Lock File", func():
 		var branch := cli.get_current_branch()
-		var patterns := cli.get_data_branches()
-		var on_data := GitCLI.branch_matches(branch, patterns)
-		var bypass := cli.is_bypass_enabled()
-		if not on_data and not bypass and not cli.get_allow_lock_on_code_branches():
+		var data_config := cli.get_data_config()
+		var patterns: PackedStringArray = data_config.branches
+		var on_data := GitCLI.branch_matches(branch, patterns) or cli.is_bypass_enabled()
+		if not on_data and not data_config.allow_lock_on_code_branches:
 			return cli.result_fail("Can't check out %s on %s. Data changes go on a data branch (%s). Hijack the file instead to try a change locally." % [
-				repo_path, branch if not branch.is_empty() else "a detached HEAD", ", ".join(patterns)])
+				described, branch if not branch.is_empty() else "a detached HEAD", ", ".join(patterns)])
 
-		var primary := cli.get_primary_data_branch(patterns)
-		var base := cli.get_data_base_ref(on_data or bypass, primary)
-		var note := ""
-		match cli.check_freshness(repo_path, base):
-			"stale_clean":
-				if on_data or bypass:
-					return cli.result_fail("A newer version of %s is on the server. Pull before checking it out." % repo_path)
-				var restored := cli.restore_from(base, repo_path)
-				if not restored.success:
-					return restored
-				note = " (loaded the latest version from %s)" % base
-			"stale_modified":
-				return cli.result_fail("A newer version of %s is on %s, and your local edits are based on an older one. Revert them, or save a copy and reapply them after checking out." % [repo_path, base])
+		var primary := GitCLI.get_primary_data_branch(patterns, cli.get_branches().refs)
+		var base := cli.get_data_base_ref(on_data, primary)
+		var stale := cli.get_stale_files(repo_paths, base)
+		var to_lock := PackedStringArray()
+		var loaded := PackedStringArray()
+		var errors := PackedStringArray()
+		for p in repo_paths:
+			match stale.get(p, ""):
+				"stale_clean":
+					if on_data:
+						errors.append("A newer version of %s is on the server. Pull before checking it out." % p)
+						continue
+					var restored := cli.restore_from(base, p)
+					if not restored.success:
+						errors.append(restored.output)
+						continue
+					loaded.append(p)
+				"stale_modified":
+					errors.append("A newer version of %s is on %s, and your local edits are based on an older one. Revert them, or save a copy and reapply them after checking out." % [p, base])
+					continue
+			to_lock.append(p)
 
-		var res := cli.lock_file(repo_path)
-		if res.success:
-			return cli.result_ok("Locked " + repo_path + note)
-		return res
+		var res := cli.lock_files(to_lock)
+		locked.append_array(res.locked)
+		if not res.success:
+			errors.append(res.output)
+		var message := "Locked " + described
+		if not loaded.is_empty():
+			message += " (loaded the latest version of %s from %s)" % [_describe(loaded), base]
+		var result := cli.result_ok(message) if errors.is_empty() else cli.result_fail("\n".join(errors))
+		result.locked = res.locked
+		return result
 	, func(ok, msg):
-		if ok and not changelist_id.is_empty():
-			changelists.assign(PackedStringArray([repo_path]), changelist_id)
-			_changelists_changed()
+		if not changelist_id.is_empty() and not locked.is_empty():
+			changelists.assign(PackedStringArray(locked.map(func(lock): return lock.path)), changelist_id)
 		if callback.is_valid():
 			callback.call(ok, msg)
 	)
 
-## Release a lock on the LFS server.
+func _to_repo_paths(paths: PackedStringArray) -> PackedStringArray:
+	var repo_paths := PackedStringArray()
+	for p in paths:
+		repo_paths.append(cli.to_repo_path(p))
+	return repo_paths
+
+static func _describe(paths: PackedStringArray) -> String:
+	return paths[0] if paths.size() == 1 else "%d files" % paths.size()
+
+func unlock_file(path: String, force: bool = false, callback: Callable = Callable()) -> void:
+	unlock_files(PackedStringArray([path]), force, callback)
+
+## Release locks on the LFS server.
 ## Refused while commits touching the file haven't been pushed: releasing the lock
 ## then would let someone else edit an older version. force skips that check.
-func unlock_file(path: String, force: bool = false, callback: Callable = Callable()) -> void:
-	_run_op("Unlocking " + path, "Unlock File", func():
-		if not force and cli.has_unpushed_commits(path):
-			return cli.result_fail("%s has commits that aren't pushed yet. Push them before releasing the lock." % cli.to_repo_path(path))
-		return cli.unlock_file(path, force)
-	, callback, "Unlocked")
+func unlock_files(paths: PackedStringArray, force: bool = false, callback: Callable = Callable()) -> void:
+	var repo_paths := _to_repo_paths(paths)
+	if repo_paths.is_empty():
+		return
+	_run_op("Unlocking " + _describe(repo_paths), "Unlock File", func():
+		var to_unlock := PackedStringArray()
+		var errors := PackedStringArray()
+		for p in repo_paths:
+			if not force and cli.has_unpushed_commits(p):
+				errors.append("%s has commits that aren't pushed yet. Push them before releasing the lock." % p)
+			else:
+				to_unlock.append(p)
+		var res := cli.unlock_files(to_unlock, force)
+		if not res.success:
+			errors.append(res.output)
+		var result := cli.result_ok("Unlocked") if errors.is_empty() else cli.result_fail("\n".join(errors))
+		result.unlocked = res.unlocked
+		return result
+	, callback)
 
 ## Turn the emergency bypass for the data branch rules on or off (this clone only)
 func set_bypass(enabled: bool, callback: Callable = Callable()) -> void:
@@ -367,10 +507,20 @@ func ensure_locksverify() -> void:
 			return
 		var res := cli.ensure_locksverify()
 		if not res.success or not res.output.is_empty():
-			_report_locksverify.call_deferred(res)
+			_report_config.call_deferred(res)
 	)
 
-func _report_locksverify(res: Dictionary) -> void:
+## Stop Git LFS from trying pure SSH first on servers that refuse it. Leaves explicit values alone.
+func ensure_ssh_transfer() -> void:
+	WorkerThreadPool.add_task(func():
+		if not cli.is_repo():
+			return
+		var res := cli.ensure_ssh_transfer()
+		if not res.success or not res.output.is_empty():
+			_report_config.call_deferred(res)
+	)
+
+func _report_config(res: Dictionary) -> void:
 	if res.success:
 		print("LFS Checkout: ", res.output)
 	else:
@@ -431,9 +581,21 @@ func describe_lfs_problems(setup: Dictionary) -> PackedStringArray:
 		lines.append(cli.foreign_lfs_hooks_message(setup.foreign_hooks))
 	return lines
 
-## Make a file writable locally without taking its lock
 func hijack_file(path: String, callback: Callable = Callable()) -> void:
-	_run_op("Hijacking " + path, "Hijack File", func(): return cli.hijack_file(path), callback)
+	hijack_files(PackedStringArray([path]), callback)
+
+## Make files writable locally without taking their locks
+func hijack_files(paths: PackedStringArray, callback: Callable = Callable()) -> void:
+	if paths.is_empty():
+		return
+	_run_op("Hijacking " + _describe(paths), "Hijack File", func():
+		var errors := PackedStringArray()
+		for p in paths:
+			var res := cli.hijack_file(p)
+			if not res.success:
+				errors.append(res.output)
+		return cli.result_ok("Writable (hijacked for local edits)") if errors.is_empty() else cli.result_fail("\n".join(errors))
+	, callback)
 
 ## Discard local changes. New files are moved to the trash.
 func revert_file(path: String, callback: Callable = Callable()) -> void:
@@ -460,7 +622,9 @@ func revert_files(paths: PackedStringArray, callback: Callable = Callable()) -> 
 			var res: Dictionary = cli.revert_file(job.path, job.is_new, job.keep_writable)
 			if not res.success:
 				return res
-		return cli.result_ok("Reverted")
+		var done := cli.result_ok("Reverted")
+		done.cleaned = PackedStringArray(jobs.map(func(job): return job.path))
+		return done
 	, callback)
 
 ## Data is committed by submitting a changelist, so it's only staged by hand
@@ -588,7 +752,7 @@ func _change_branch(op_name: String, branch: String, action: Callable, callback:
 		var before: String = cli.execute_git(PackedStringArray(["rev-parse", "HEAD"]), false).output
 		var res: Dictionary = action.call()
 		if res.success:
-			changed.append_array(cli.get_changed_between(before, "HEAD"))
+			changed.append_array(cli.get_changed_between(before + "..HEAD"))
 		return res
 	, func(ok, msg):
 		if ok:
@@ -635,10 +799,7 @@ func delete_changelist(id: String) -> bool:
 	return ok
 
 func move_to_changelist(paths: PackedStringArray, id: String) -> void:
-	var repo_paths := PackedStringArray()
-	for p in paths:
-		repo_paths.append(cli.to_repo_path(p))
-	changelists.assign(repo_paths, id)
+	changelists.assign(_to_repo_paths(paths), id)
 	_changelists_changed()
 
 ## Submit a changelist: commit its files, push, then release its locks.
@@ -683,12 +844,6 @@ func submit_changelist(id: String, message: String, callback: Callable = Callabl
 		_fail_now("Submit", "'%s' has no changes to submit" % cl.name, callback)
 		return
 
-	# Everything else that's changed locally, to stash on a branch switch
-	var others := PackedStringArray()
-	for p in s.changed_files:
-		if not to_commit.has(p):
-			others.append(p)
-
 	var direct := s.can_commit_data()
 	if not direct and s.primary_data_branch.is_empty():
 		_fail_now("Submit", "No data branch to submit to. Create %s, or list your data branches in .lfscheckout." % " or ".join(s.data_branches), callback)
@@ -701,7 +856,6 @@ func submit_changelist(id: String, message: String, callback: Callable = Callabl
 		"message": message,
 		"to_commit": to_commit,
 		"to_unlock": to_unlock,
-		"others": others,
 		"original": s.branch_name,
 		"target": s.branch_name if direct else s.primary_data_branch,
 		"name": cl.name,
@@ -714,7 +868,6 @@ func submit_changelist(id: String, message: String, callback: Callable = Callabl
 		elif (msg as String).begins_with(PENDING_PREFIX):
 			changelists.set_pending_push(id, true, plan.target)
 		_rescan_filesystem()
-		_changelists_changed()
 		if callback.is_valid():
 			callback.call(ok, msg)
 	)
@@ -723,28 +876,44 @@ func submit_changelist(id: String, message: String, callback: Callable = Callabl
 func _submit_work(plan: Dictionary) -> Dictionary:
 	if plan.pending:
 		# A previous submit committed but didn't finish pushing or unlocking
+		_report_progress("Submitting %s: pushing" % plan.name)
 		var retry := cli.push_branch(plan.pending_branch)
 		if not retry.success:
 			return cli.result_fail(PENDING_PREFIX + "the push failed again:\n" + retry.output)
-		return _unlock_all(plan.to_unlock, "Pushed and released the locks")
+		return _unlock_submitted(plan, "Pushed and released the locks")
 
 	if plan.direct:
+		_report_progress("Submitting %s: committing" % plan.name)
 		var commit_res := cli.commit_paths(plan.message, plan.to_commit)
 		if not commit_res.success:
 			return commit_res
+		_report_progress("Submitting %s: pushing" % plan.name)
 		var push_res := cli.push_branch(plan.target)
 		if not push_res.success:
-			return cli.result_fail(PENDING_PREFIX + "the push failed. Submit again to retry:\n" + push_res.output)
-		return _unlock_all(plan.to_unlock, "Submitted '%s' to %s" % [plan.name, plan.target])
+			var failed := cli.result_fail(PENDING_PREFIX + "the push failed. Submit again to retry:\n" + push_res.output)
+			failed.cleaned = plan.to_commit
+			return failed
+		return _unlock_submitted(plan, "Submitted '%s' to %s" % [plan.name, plan.target])
 
-	# Code branch: submit from the data branch, then come back
+	# Code branch: submit from the data branch, then come back.
+	# First stash everything else that's changed. Read it now: saving the open scenes
+	# may have changed files since the last refresh.
+	var status := cli.get_status()
+	if not status.success:
+		return cli.result_fail("Couldn't read git status")
+	var others := PackedStringArray()
+	for entry in status.entries:
+		if not plan.to_commit.has(entry.path):
+			others.append(entry.path)
 	var stash_sha := ""
-	if not plan.others.is_empty():
-		var stash := cli.stash_paths("lfs-checkout: other changes while submitting " + plan.name, plan.others)
+	if not others.is_empty():
+		_report_progress("Submitting %s: setting other changes aside" % plan.name)
+		var stash := cli.stash_paths("lfs-checkout: other changes while submitting " + plan.name, others)
 		if not stash.success:
 			return cli.result_fail("Couldn't set your other changes aside:\n" + stash.output)
 		stash_sha = stash.output
 
+	_report_progress("Submitting %s: switching to %s" % [plan.name, plan.target])
 	var switched := cli.switch_branch(plan.target)
 	if not switched.success:
 		return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't switch to %s:\n%s" % [plan.target, switched.output]))
@@ -754,18 +923,24 @@ func _submit_work(plan: Dictionary) -> Dictionary:
 		if not pulled.success:
 			return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't update %s from the server:\n%s" % [plan.target, pulled.output]))
 
+	_report_progress("Submitting %s: committing" % plan.name)
 	var committed := cli.commit_paths(plan.message, plan.to_commit)
 	if not committed.success:
 		return cli.result_fail(_return_from_submit(plan.original, stash_sha, "Couldn't commit on %s:\n%s" % [plan.target, committed.output]))
 
+	_report_progress("Submitting %s: pushing" % plan.name)
 	var pushed := cli.push_branch(plan.target)
 	if not pushed.success:
 		return cli.result_fail(_return_from_submit(plan.original, stash_sha, PENDING_PREFIX + "the push failed. Submit again to retry:\n" + pushed.output))
 
-	var unlocked := _unlock_all(plan.to_unlock, "Submitted '%s' to %s" % [plan.name, plan.target])
+	var unlocked := _unlock_submitted(plan, "Submitted '%s' to %s" % [plan.name, plan.target])
+	_report_progress("Submitting %s: switching back to %s" % [plan.name, plan.original])
 	var msg := _return_from_submit(plan.original, stash_sha, unlocked.output)
 	var back_ok: bool = cli.get_current_branch() == plan.original and (stash_sha.is_empty() or cli.find_stash(stash_sha).is_empty())
-	return cli.result_ok(msg) if unlocked.success and back_ok else cli.result_fail(msg)
+	var result := cli.result_ok(msg) if unlocked.success and back_ok else cli.result_fail(msg)
+	result.unlocked = unlocked.unlocked
+	result.cleaned = plan.to_commit
+	return result
 
 ## Switch back to the original branch and restore the stashed changes.
 ## Returns message, plus what to do if either step failed.
@@ -783,15 +958,17 @@ func _return_from_submit(original: String, stash_sha: String, message: String) -
 			message += "\n\nYour other changes couldn't be restored and are still in the stash (%s):\n%s" % [stash_sha.left(8), popped.output]
 	return message
 
-func _unlock_all(paths: PackedStringArray, ok_message: String) -> Dictionary:
-	var failed := PackedStringArray()
-	for p in paths:
-		var res := cli.unlock_file(p)
-		if not res.success:
-			failed.append("%s: %s" % [p, res.output])
-	if failed.is_empty():
-		return cli.result_ok(ok_message)
-	return cli.result_fail(ok_message + ", but some locks weren't released:\n  " + "\n  ".join(failed))
+## The last step of a submit: release the locks, and say what's now committed
+func _unlock_submitted(plan: Dictionary, ok_message: String) -> Dictionary:
+	_report_progress("Submitting %s: releasing locks" % plan.name)
+	var res := cli.unlock_files(plan.to_unlock)
+	var result := cli.result_ok(ok_message)
+	if not res.success:
+		result = cli.result_fail(ok_message + ", but some locks weren't released:\n  " + (res.output as String).replace("\n", "\n  "))
+	result.unlocked = res.unlocked
+	if not plan.pending:
+		result.cleaned = plan.to_commit
+	return result
 
 ## Shelve a changelist: stash its changed files. Locks are kept.
 func shelve_changelist(id: String, callback: Callable = Callable()) -> void:
@@ -823,12 +1000,13 @@ func shelve_changelist(id: String, callback: Callable = Callable()) -> void:
 		for p in paths:
 			if cli.is_path_lockable(p):
 				cli.set_file_writable(p, mine.has(p))
-		return cli.result_ok("Shelved '%s'" % cl_name)
+		var done := cli.result_ok("Shelved '%s'" % cl_name)
+		done.cleaned = paths
+		return done
 	, func(ok, msg):
 		if ok:
 			changelists.set_shelved(id, sha[0], paths)
 		_rescan_filesystem()
-		_changelists_changed()
 		if callback.is_valid():
 			callback.call(ok, msg)
 	)
@@ -853,7 +1031,6 @@ func unshelve_changelist(id: String, callback: Callable = Callable()) -> void:
 		if ok or cli.find_stash(sha).is_empty():
 			changelists.set_shelved(id, "", PackedStringArray())
 		_rescan_filesystem()
-		_changelists_changed()
 		if callback.is_valid():
 			callback.call(ok, msg)
 	)

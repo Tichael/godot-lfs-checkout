@@ -147,7 +147,8 @@ class CommitItem extends RefCounted:
 	var graph_lane: int = 0
 	var graph_lines: Array[Dictionary] = []
 
-## Full repository snapshot. Built on a worker thread, then read-only on the main thread.
+## Full repository snapshot. Its local part is read on a worker thread. The file lists
+## are then worked out on the main thread, again each time the locks change.
 class RepoSnapshot extends RefCounted:
 	var is_repo: bool = false
 	var branch_name: String = ""
@@ -183,6 +184,8 @@ class RepoSnapshot extends RefCounted:
 	func can_lock_data() -> bool:
 		return can_commit_data() or allow_lock_on_code_branches
 
+	var entries: Array = []                  ## Changed files, from GitCLI.get_status()
+
 	# Categorized file lists
 	var staged_files: Array[FileStatusItem] = []
 	var working_files: Array[FileStatusItem] = []
@@ -190,4 +193,4 @@ class RepoSnapshot extends RefCounted:
 	var locked_by_other_files: Array[FileStatusItem] = []
 	var changed_files: Dictionary = {}       # repo path -> FileStatusItem
 	var active_server_locks: Dictionary = {} # repo path -> LockRecord
-	var lockable: Dictionary = {}            # repo path -> bool, for every path checked
+	var lockable: Dictionary = {}            # repo path -> bool, for every changed path

@@ -30,6 +30,7 @@ var pull_btn: Button
 var push_btn: Button
 var new_changelist_btn: Button
 
+var progress_label: Label
 var workflow_label: Label
 var data_branch_label: Label
 var hijack_banner: HijackWarningBanner
@@ -87,6 +88,7 @@ func setup(manager: LFSManager) -> void:
 		lfs_manager.snapshot_updated.connect(_on_snapshot_updated)
 		lfs_manager.operation_started.connect(_on_op_started)
 		lfs_manager.operation_completed.connect(_on_op_completed)
+		lfs_manager.progress_changed.connect(_on_progress_changed)
 
 func _build_ui() -> void:
 	add_theme_constant_override("separation", 6)
@@ -114,6 +116,12 @@ func _build_ui() -> void:
 	pull_btn.pressed.connect(func(): lfs_manager.pull())
 	push_btn = _header_button(header, "MoveUp", "Push commits")
 	push_btn.pressed.connect(func(): lfs_manager.push())
+
+	# What the running operation is doing. Keeps its space, so the lists don't jump.
+	progress_label = Label.new()
+	progress_label.clip_text = true
+	progress_label.add_theme_color_override("font_color", COLOR_MUTED)
+	add_child(progress_label)
 
 	# 2. Warnings that concern the whole clone (bypass, hook, Git LFS)
 	workflow_label = _notice_label(self)
@@ -196,6 +204,10 @@ func _header_button(parent: Control, icon_name: String, tooltip: String) -> Butt
 func _on_refresh_pressed() -> void:
 	if lfs_manager != null:
 		lfs_manager.refresh_async()
+
+func _on_progress_changed(text: String) -> void:
+	progress_label.text = text + "..." if not text.is_empty() else ""
+	progress_label.tooltip_text = text
 
 func _on_op_started(_op_name: String) -> void:
 	refresh_btn.disabled = true
@@ -675,10 +687,9 @@ func _build_context_menu(tree: Tree) -> void:
 	var total := all.size()
 	_add_context_action("Stage", "Add", stage, total, func(p): lfs_manager.stage_paths(p))
 	_add_context_action("Unstage", "Remove", unstage, total, func(p): lfs_manager.unstage_paths(p))
-	_add_context_action("Check Out", "Lock", check_out, total, func(p): _in_turn(p, lfs_manager.checkout_file))
-	_add_context_action("Release Lock", "Unlock", release, total, func(p):
-		_in_turn(p, func(path, done): lfs_manager.unlock_file(path, false, done)))
-	_add_context_action("Hijack", "Edit", hijack, total, func(p): _in_turn(p, lfs_manager.hijack_file))
+	_add_context_action("Check Out", "Lock", check_out, total, func(p): lfs_manager.checkout_files(p))
+	_add_context_action("Release Lock", "Unlock", release, total, func(p): lfs_manager.unlock_files(p))
+	_add_context_action("Hijack", "Edit", hijack, total, func(p): lfs_manager.hijack_files(p))
 	if not move.is_empty():
 		_add_move_submenu(PackedStringArray(move.keys()), total)
 	_add_context_action("Discard Changes...", "Reload", discard, total, _confirm_discard)
@@ -726,12 +737,6 @@ func _add_move_submenu(paths: PackedStringArray, total: int) -> void:
 	if paths.size() < total:
 		label += " (%d of %d)" % [paths.size(), total]
 	context_menu.add_submenu_node_item(label, menu)
-
-## Run action(path, callback) on one file after another, carrying on past failures
-func _in_turn(paths: PackedStringArray, action: Callable) -> void:
-	if paths.is_empty():
-		return
-	action.call(paths[0], func(_ok, _msg): _in_turn(paths.slice(1), action))
 
 # =========================================================================
 # DIALOGS
@@ -801,6 +806,7 @@ func _prompt_submit(cl_id: String) -> void:
 	edit.placeholder_text = "Describe the change (commit message)"
 	edit.text = cl.description if not cl.description.is_empty() else ("" if cl.is_default() else cl.name)
 	edit.custom_minimum_size = Vector2(420, 90)
+	edit.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	box.add_child(edit)
 	dialog.confirmed.connect(func():
 		lfs_manager.changelists.set_description(cl_id, edit.text)
