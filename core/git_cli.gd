@@ -446,7 +446,8 @@ func get_data_base_ref(on_data_branch: bool, primary: String) -> String:
 
 ## Which files aren't based on the latest version in base_ref. Fetches first.
 ## Returns path -> "stale_clean" (newer version available, no local edits) or
-## "stale_modified" (newer version available, and the local copy has edits).
+## "stale_modified" (newer version available, and loading it with restore_from would
+## lose local edits, to the file or its .import file).
 ## Up-to-date files aren't listed.
 func get_stale_files(repo_paths: PackedStringArray, base_ref: String) -> Dictionary:
 	var stale := {}
@@ -458,9 +459,23 @@ func get_stale_files(repo_paths: PackedStringArray, base_ref: String) -> Diction
 	var newer := get_changed_between("HEAD..." + base_ref)
 	for p in repo_paths:
 		if newer.has(p):
-			var modified: bool = execute_git(PackedStringArray(["--literal-pathspecs", "diff", "--quiet", "HEAD", "--", p]), false).exit_code == 1
+			var modified := _would_lose_edits(base_ref, p) or _would_lose_edits(base_ref, p + ".import")
 			stale[p] = "stale_modified" if modified else "stale_clean"
 	return stale
+
+## Whether replacing a file with base_ref's version would lose local changes
+func _would_lose_edits(base_ref: String, path: String) -> bool:
+	var changed: bool = not execute_git(PackedStringArray(["--literal-pathspecs", "diff", "--quiet", "HEAD", "--", path]), false).success
+	if not changed and FileAccess.file_exists(to_abs_path(path)):
+		# The diff skips files git doesn't track
+		changed = not execute_git(PackedStringArray(["--literal-pathspecs", "ls-files", "--error-unmatch", "--", path]), false).success
+	if not changed:
+		return false
+	# restore_from leaves an .import file alone when base_ref doesn't have it
+	if path.ends_with(".import") and not execute_git(PackedStringArray(["cat-file", "-e", base_ref + ":" + path]), false).success:
+		return false
+	# It may already be that version, loaded by a checkout that then couldn't lock it
+	return not _files_match(base_ref, PackedStringArray([path]))
 
 ## Put base_ref's version of a file (and its .import file) in the working tree
 func restore_from(base_ref: String, path: String) -> Dictionary:
@@ -780,15 +795,125 @@ func commit_paths(message: String, paths: PackedStringArray) -> Dictionary:
 		return add
 	return execute_git(_with_pathspec(PackedStringArray(["commit", "-m", message, "--only"]), paths))
 
-## Stash exactly these paths, including new files. Returns the stash commit in "output".
+## Stash exactly these paths, including new files. Returns the stash commit in "output",
+## or "" when there was nothing to stash (like changes inside a submodule).
 func stash_paths(message: String, paths: PackedStringArray) -> Dictionary:
 	if paths.is_empty():
 		return result_fail("Nothing to shelve")
+	var before := _latest_stash()
 	var res := execute_git(_with_pathspec(PackedStringArray(["stash", "push", "--include-untracked", "-m", message]), paths))
+	var sha := _latest_stash()
+	if not res.success:
+		# It can fail after stashing, when another program has one of the files open.
+		# Some files may be gone from the working tree then, so put them back.
+		if sha != before and not _undo_stash(sha):
+			return result_fail("%s\nThese changes are in the stash (%s)." % [res.output, sha.left(8)])
+		return res
+	# git also succeeds when it stashed nothing; the latest stash is then an unrelated one
+	return result_ok(sha if sha != before else "")
+
+func _latest_stash() -> String:
+	return execute_git(PackedStringArray(["rev-parse", "-q", "--verify", "refs/stash"]), false).output
+
+## What a stash did to its files, as {changed, added, deleted}. added: files git didn't track.
+func get_stash_files(sha: String) -> Dictionary:
+	var files := {"success": false, "changed": PackedStringArray(), "added": PackedStringArray(), "deleted": PackedStringArray()}
+	var diff := execute_git(PackedStringArray(["diff", "--name-status", "--no-renames", sha + "^1", sha, "--"]), false)
+	if not diff.success:
+		return files
+	for line: String in (diff.raw as String).split("\n", false):
+		files["deleted" if line.begins_with("D") else "changed"].append(unquote(line.get_slice("\t", 1)))
+	# New files are in a third parent, which is only there when there are some
+	if _ref_exists(sha + "^3"):
+		var added := execute_git(PackedStringArray(["ls-tree", "-r", "--full-tree", "--name-only", sha + "^3"]), false)
+		if not added.success:
+			return files
+		for line: String in (added.raw as String).split("\n", false):
+			files.added.append(unquote(line))
+	files.success = true
+	return files
+
+## Make the working tree's copies exactly what they were when stashed, whatever the
+## current commit has. Unlike pop_stash, this doesn't merge, and it keeps the stash.
+func write_stash_files(sha: String, files: Dictionary) -> Dictionary:
+	for p: String in files.deleted:
+		if not _delete_file(p):
+			return result_fail("Couldn't delete " + p)
+	for source: Array in [[sha, files.changed], [sha + "^3", files.added]]:
+		if not source[1].is_empty():
+			var res := execute_git(_with_pathspec(PackedStringArray(["--literal-pathspecs", "restore", "--source=" + source[0], "--worktree"]), source[1]))
+			# git can't replace a file that another program has open. That's fine if it never left.
+			if not res.success and not _files_match(source[0], source[1]):
+				return res
+	return result_ok()
+
+## Whether the working tree has exactly a commit's version of these files
+func _files_match(ref: String, paths: PackedStringArray) -> bool:
+	if paths.is_empty():
+		return true
+	var wanted := get_blobs(ref, paths)
+	for p in paths:
+		var hashed := execute_git(PackedStringArray(["hash-object", "--", p]), false)
+		if not hashed.success or hashed.output != wanted.blobs.get(p, ""):
+			return false
+	return true
+
+## Put back the files of a stash that was only just made, then delete it.
+## If that fails, the stash is kept.
+func _undo_stash(sha: String) -> bool:
+	var files := get_stash_files(sha)
+	return files.success and write_stash_files(sha, files).success and drop_stash(sha).success
+
+## Make these files match the current commit, deleting the ones it doesn't have.
+## Only for files whose contents are saved elsewhere. A file that can't be deleted is
+## left there: it's untracked, so it doesn't block switching branches.
+func reset_files(paths: PackedStringArray) -> Dictionary:
+	var res := unstage_paths(paths)
 	if not res.success:
 		return res
-	var sha := execute_git(PackedStringArray(["rev-parse", "stash@{0}"]), false)
-	return result_ok(sha.output) if sha.success else sha
+	var in_head := get_blobs("HEAD", paths)
+	if not in_head.success:
+		return in_head
+	var to_restore := PackedStringArray()
+	for p in paths:
+		if in_head.blobs.has(p):
+			to_restore.append(p)
+		else:
+			_delete_file(p)
+	if to_restore.is_empty():
+		return result_ok()
+	return execute_git(_with_pathspec(PackedStringArray(["--literal-pathspecs", "restore", "--worktree"]), to_restore))
+
+## Unstage exactly these paths, including staged deletions
+func unstage_paths(paths: PackedStringArray) -> Dictionary:
+	if paths.is_empty():
+		return result_ok()
+	return execute_git(_with_pathspec(PackedStringArray(["--literal-pathspecs", "reset", "-q"]), paths))
+
+func _delete_file(path: String) -> bool:
+	var abs_path := to_abs_path(path)
+	if not FileAccess.file_exists(abs_path):
+		return true
+	set_file_writable(path, true)
+	return DirAccess.remove_absolute(abs_path) == OK
+
+## The version of each of these files in a commit, as {success, output, blobs: path -> id}.
+## Files it doesn't have aren't listed. A folder with that name counts as a version.
+func get_blobs(ref: String, paths: PackedStringArray) -> Dictionary:
+	var blobs := {}
+	var wanted := {}
+	for p in paths:
+		wanted[p] = true
+	# Lists everything, so any number of paths works
+	var res := execute_git(PackedStringArray(["ls-tree", "-r", "-t", "--full-tree", ref]), false)
+	# "<mode> <type> <id><TAB><path>"
+	for line: String in (res.raw as String).split("\n", false):
+		var p := unquote(line.get_slice("\t", 1))
+		if wanted.has(p):
+			blobs[p] = line.get_slice("\t", 0).get_slice(" ", 2)
+	var result := result_ok() if res.success else result_fail("Couldn't read the files in %s:\n%s" % [ref, res.stderr])
+	result.blobs = blobs
+	return result
 
 ## The stash@{n} entry for a stash commit, or "" if it's gone
 func find_stash(sha: String) -> String:
@@ -804,7 +929,36 @@ func pop_stash(sha: String) -> Dictionary:
 	var ref := find_stash(sha)
 	if ref.is_empty():
 		return result_fail("The shelved changes are no longer in the stash list")
-	return execute_git(PackedStringArray(["stash", "pop", ref]))
+	var res := execute_git(PackedStringArray(["stash", "pop", ref]))
+	# git also fails when a new file is already there, which is fine if it's the same
+	# (it couldn't be moved away because another program had it open)
+	if not res.success and not find_stash(sha).is_empty() and _has_stash_files(sha):
+		return drop_stash(sha)
+	return res
+
+## Whether the working tree has exactly the files of a stash
+func _has_stash_files(sha: String) -> bool:
+	var files := get_stash_files(sha)
+	if not files.success:
+		return false
+	for p: String in files.deleted:
+		if FileAccess.file_exists(to_abs_path(p)):
+			return false
+	return _files_match(sha, files.changed) and _files_match(sha + "^3", files.added)
+
+## Whether a file has the name of one of this path's folders
+func is_inside_file(path: String) -> bool:
+	var dir := path.get_base_dir()
+	while not dir.is_empty():
+		if FileAccess.file_exists(to_abs_path(dir)):
+			return true
+		dir = dir.get_base_dir()
+	return false
+
+## Delete a stash whose changes are saved elsewhere
+func drop_stash(sha: String) -> Dictionary:
+	var ref := find_stash(sha)
+	return result_ok() if ref.is_empty() else execute_git(PackedStringArray(["stash", "drop", "-q", ref]))
 
 ## Push a branch that may not be checked out, to its remote (origin by default)
 func push_branch(branch: String) -> Dictionary:

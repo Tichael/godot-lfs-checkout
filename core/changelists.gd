@@ -51,11 +51,15 @@ class Changelist extends RefCounted:
 var _dir: String = ""
 var _changelists: Array[Changelist] = []
 var _assignments: Dictionary = {}  # repo path -> changelist id
+## Files whose local edits started from another version than the current branch's:
+## checking out on a code branch loads the latest one. repo path -> blob id
+var _loaded: Dictionary = {}
 
 func load_from(state_dir: String) -> void:
 	_dir = state_dir
 	_changelists.clear()
 	_assignments.clear()
+	_loaded.clear()
 	var path := _dir + "/" + FILE_NAME
 	if not _dir.is_empty() and FileAccess.file_exists(path):
 		var data = JSON.parse_string(FileAccess.get_file_as_string(path))
@@ -68,6 +72,9 @@ func load_from(state_dir: String) -> void:
 			var assignments = data.get("assignments", {})
 			if assignments is Dictionary:
 				_assignments = assignments
+			var loaded = data.get("loaded", {})
+			if loaded is Dictionary:
+				_loaded = loaded
 	if get_changelist(DEFAULT_ID) == null:
 		var default_cl := Changelist.new()
 		default_cl.id = DEFAULT_ID
@@ -82,7 +89,7 @@ func save() -> void:
 	if _dir.is_empty():
 		return
 	DirAccess.make_dir_recursive_absolute(_dir)
-	var data := {"changelists": _changelists.map(func(cl): return cl.to_dict()), "assignments": _assignments}
+	var data := {"changelists": _changelists.map(func(cl): return cl.to_dict()), "assignments": _assignments, "loaded": _loaded}
 	var f := FileAccess.open(_dir + "/" + FILE_NAME, FileAccess.WRITE)
 	if f != null:
 		f.store_string(JSON.stringify(data, "\t"))
@@ -154,6 +161,26 @@ func prune(live_paths: Dictionary) -> void:
 	for p in _assignments.keys():
 		if not live_paths.has(p) and not live_paths.has(p + ".import"):
 			_assignments.erase(p)
+			changed = true
+	if changed:
+		save()
+
+## Remember the versions (path -> blob id) that checking out loaded
+func set_loaded(blobs: Dictionary) -> void:
+	if not blobs.is_empty():
+		_loaded.merge(blobs, true)
+		save()
+
+func get_loaded() -> Dictionary:
+	return _loaded.duplicate()
+
+## Forget the loaded versions of files that are back to the current branch's version.
+## changed_paths: every changed or shelved file
+func prune_loaded(changed_paths: Dictionary) -> void:
+	var changed := false
+	for p in _loaded.keys():
+		if not changed_paths.has(p):
+			_loaded.erase(p)
 			changed = true
 	if changed:
 		save()

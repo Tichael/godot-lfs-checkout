@@ -130,11 +130,14 @@ while on a feature branch, without committing it there:
 1. Check out the data files. Your copy has to match the latest version on the
    primary data branch (the first one listed that exists, usually `main`). If
    your copy is unchanged but older, the addon loads the latest version first.
-   If you've already edited an older version, checkout is refused.
+   If you've already edited an older version, or created a file with the same
+   name, checkout is refused.
 2. Work on your code and data as usual. The data stays uncommitted, and you keep the locks.
-3. **Submit** the changelist. The addon sets your other changes aside in a
-   stash, switches to `main`, brings it up to date, commits and pushes the
-   changelist, releases its locks, switches back and restores your other changes.
+3. **Submit** the changelist. The addon sets your changes aside in the stash,
+   switches to `main`, brings it up to date, commits and pushes the changelist,
+   releases its locks, switches back and restores your other changes. It refuses
+   if your edits aren't based on the version on `main`, for example when a
+   teammate added a file with the same name.
 
 If any step fails, the addon stops, switches back and restores what it can,
 and a dialog says what's left to do.
